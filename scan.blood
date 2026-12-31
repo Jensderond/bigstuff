@@ -32,6 +32,8 @@ pub struct Item {
     pub note: str = "",
     /// It may hold what cannot be made again, so it is only ever marked by itself.
     pub careful: bool = false,
+    /// Work that was found in it, which is why it is `careful`; goes before the note.
+    pub work: str = "",
     pub bytes: u64 = 0,
     pub newest_ns: i64 = 0,
     pub known: Known = .Not,
@@ -203,11 +205,18 @@ priv fn hand_in(mut found: Stream, stream: std.sync.Mutex<Stream>) {
     }
 }
 
+/// What measuring gave besides the sizes: directories it could not read, and clones of other
+/// repositories, each with the position of the item it is in.
+pub struct Measured { pub unreadable: u64 = 0, pub clones: Vec<(u64, str)> = [] }
+
+/// What one worker keeps for the end.
+priv struct Extra { links: Vec<Link> = [], clones: Vec<(u64, str)> = [], unreadable: u64 = 0 }
+
 /// Adds up the sizes of the `items` at the positions in `order` in the `cells` at the same positions,
-/// more or less in that order, and returns how many directories it could not read. Leaves out the
+/// more or less in that order. Leaves out the
 /// directories in `apart`, which are items of their own inside a worktree. `dev` is the volume that all
 /// but home caches and worktrees have to be on.
-pub fn measure(items: [Item], cells: [Cell], order: [u64], apart: Map<str, bool>, dev: u64, stop: std.sync.Atomic<bool>) -> u64
+pub fn measure(items: [Item], cells: [Cell], order: [u64], apart: Map<str, bool>, dev: u64, stop: std.sync.Atomic<bool>) -> Measured
     needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
     let jobs: Vec<walk.DirJob> = []
     // The last one is taken first.
@@ -219,23 +228,23 @@ pub fn measure(items: [Item], cells: [Cell], order: [u64], apart: Map<str, bool>
         job.depth = 2
         jobs.push(move job)
     }
-    if jobs.is_empty() { return 0 }
+    if jobs.is_empty() { return Measured {} }
     let plan = walk.compute_fd_plan(std.num.clamp(std.os.cpu_count(), 1, MEASURERS))
     let sh = walk.StealShared.new(mut jobs, 0, plan.workers, 0)
-    let parts = std.tasks.run_workers<(Vec<Link>, u64)>(plan.workers, { _ =>
+    let parts = std.tasks.run_workers<Extra>(plan.workers, { _ =>
         measure_worker(sh, items, cells, apart, plan.pin_budget, stop)
     })
     let _ = walk.StealShared.finish(move sh)
     let links: Vec<Link> = []
-    let unreadable: u64 = 0
+    let measured = Measured {}
     for part in move parts {
-        let (some, failed) = move part
-        for link in some { links.push(link) }
-        unreadable += failed
+        for link in part.links { links.push(link) }
+        for clone in part.clones { measured.clones.push(clone.clone()) }
+        measured.unreadable += part.unreadable
     }
     add_links(mut links, cells)
     for n in 0..order.len { cells[order[n]].finish() }
-    unreadable
+    measured
 }
 
 /// Counts a file with several names when all of them are inside one item.
@@ -254,9 +263,8 @@ priv fn add_links(mut links: Vec<Link>, cells: [Cell]) {
 priv fn measure_worker(
     sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
     items: [Item], cells: [Cell], apart: Map<str, bool>, pin_budget: u32, stop: std.sync.Atomic<bool>,
-) -> (Vec<Link>, u64) needs { std.os.Libc, walk.DarwinBulkSys } {
-    let links: Vec<Link> = []
-    let unreadable: u64 = 0
+) -> Extra needs { std.os.Libc, walk.DarwinBulkSys } {
+    let extra = Extra {}
     let worker = walk.StealWorker.new(pin_budget)
     let buf = std.bytes.Bytes.new()
     let children: Vec<walk.DirJob> = []
@@ -267,7 +275,7 @@ priv fn measure_worker(
         match move opened {
             .Err(e) => {
                 // What is gone was cleaned up while we were still measuring.
-                if e.code != std.os.ENOENT { unreadable += 1 }
+                if e.code != std.os.ENOENT { extra.unreadable += 1 }
                 let _ = cells[i].pending.fetch_sub(1, .AcqRel)
                 if walk.StealWorker.finish_failed_dir(sh) { break .None }
                 continue(.None)
@@ -279,9 +287,9 @@ priv fn measure_worker(
                     if walk.StealWorker.finish_failed_dir(sh) { break .None }
                     continue(.None)
                 }
-                let before = links.len()
-                if !size_dir(dir, job, mut buf, mut children, mut links, cells[i]) { unreadable += 1 }
-                if links.len() > before { cells[i].links.store(true, .Release) }
+                let before = extra.links.len()
+                if !size_dir(dir, job, mut buf, mut children, mut extra, cells[i]) { extra.unreadable += 1 }
+                if extra.links.len() > before { cells[i].links.store(true, .Release) }
                 if items[i].kind is .Tree { leave_out(mut children, apart) }
                 // This one is done, and the subdirectories are to do.
                 if children.is_empty() { let _ = cells[i].pending.fetch_sub(1, .AcqRel) }
@@ -293,7 +301,7 @@ priv fn measure_worker(
         }
     }
     let _ = walk.StealWorker.close(move worker, move last)
-    (move links, unreadable)
+    extra
 }
 
 /// Drops the subdirectories of a worktree that are items themselves.
@@ -440,7 +448,7 @@ priv fn search_dir(
 /// be read.
 priv fn size_dir(
     dir: std.os.DirFd, job: walk.DirJob, mut buf: std.bytes.Bytes, mut children: Vec<walk.DirJob>,
-    mut links: Vec<Link>, cell: Cell,
+    mut extra: Extra, cell: Cell,
 ) -> bool needs { std.os.Libc, walk.DarwinBulkSys } {
     let tally = Tally {}
     let ok = try {
@@ -448,11 +456,11 @@ priv fn size_dir(
             .Count(first) => {
                 let count = first
                 while count > 0 {
-                    size_chunk(buf, count, job, mut children, mut links, mut tally)
+                    size_chunk(buf, count, job, mut children, mut extra, mut tally)
                     count = walk.bulk_read_dir_chunk(dir, .Metadata, mut buf, BULK_CHUNK)?
                 }
             }
-            .Unsupported => size_by_stat(dir, job, mut buf, mut children, mut links, mut tally)?,
+            .Unsupported => size_by_stat(dir, job, mut buf, mut children, mut extra, mut tally)?,
         }
         true
     } catch {
@@ -462,10 +470,26 @@ priv fn size_dir(
     ok
 }
 
+/// Notes the directory of `job` when `name` in it says that it is a clone.
+priv fn note_clone(name: [u8], job: walk.DirJob, mut extra: Extra) {
+    if name.len != 4 || !std.bytes.eq(name, ".git") { return }
+    let dir = std.path.OsPath.from_bytes(job.path_cstr.view_range(0, job.full_len())).to_str_lossy()
+    extra.clones.push((job.ticket.to_u64() - 1, dir))
+}
+
+/// The clones of other repositories in the directory at `path`, however deep.
+pub fn clones_in(path: std.path.OsPath) -> Vec<str> needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let items: Vec<Item> = [Item { kind: .Deps, path: path.clone() }]
+    let cells = [Cell.new() for _ in 0..1u64]
+    let stop = std.sync.Atomic.new(false)
+    let measured = measure(items.view_of(), cells.view_of(), [0], Map.new(), 0, stop)
+    [clone.1.clone() for clone in measured.clones]
+}
+
 /// Adds the `count` records of one bulk listing in `buf`.
 priv fn size_chunk(
     buf: std.bytes.Bytes, count: i32, job: walk.DirJob,
-    mut children: Vec<walk.DirJob>, mut links: Vec<Link>, mut tally: Tally,
+    mut children: Vec<walk.DirJob>, mut extra: Extra, mut tally: Tally,
 ) {
     let raw = buf.view_of()
     let at: u64 = 0
@@ -478,10 +502,11 @@ priv fn size_chunk(
                 at = rec_end
                 tally.newest_ns = std.num.max(tally.newest_ns, mtime_ns)
                 let is_dir = walk.darwin_objtype_kind(objtype) is .Dir
+                note_clone(raw[noff..noff + raw_len], job, mut extra)
                 if is_dir && mnt_status == 0 {
                     children.push(walk.DirJob.child(job, job.ticket, 0, raw[noff..noff + raw_len], job.known_dev, 0, false))
                 }
-                if !is_dir && nlink > 1 { links.push(Link { ticket: job.ticket, ino, nlink, bytes: dsize }) }
+                if !is_dir && nlink > 1 { extra.links.push(Link { ticket: job.ticket, ino, nlink, bytes: dsize }) }
                 else { tally.bytes += dsize }
             }
         }
@@ -491,19 +516,20 @@ priv fn size_chunk(
 /// The same for a volume without bulk listings: one stat per entry.
 priv fn size_by_stat(
     dir: std.os.DirFd, job: walk.DirJob, mut buf: std.bytes.Bytes,
-    mut children: Vec<walk.DirJob>, mut links: Vec<Link>, mut tally: Tally,
+    mut children: Vec<walk.DirJob>, mut extra: Extra, mut tally: Tally,
 ) needs { std.os.Libc } fails { std.os.Errno } {
     let st = std.sys.zero_stat()
     let cursor = std.os.DirCursor.new()
     while cursor.next(dir, mut buf, DIRENT_CHUNK)? is .Some(entry) {
         dir.fstatat_in(buf, entry.name_off, entry.name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
         let meta = std.sys.stat_meta(st)
+        note_clone(buf.view_range(entry.name_off, entry.name_off + entry.name_len), job, mut extra)
         tally.newest_ns = std.num.max(tally.newest_ns, meta.modified.ns)
         if meta.kind is .Dir {
             let name = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
             children.push(walk.DirJob.child(job, job.ticket, 0, name, job.known_dev, 0, false))
         } else if meta.nlink > 1 {
-            links.push(Link { ticket: job.ticket, ino: meta.inode, nlink: meta.nlink.to_u32(), bytes: meta.len })
+            extra.links.push(Link { ticket: job.ticket, ino: meta.inode, nlink: meta.nlink.to_u32(), bytes: meta.len })
         } else {
             tally.bytes += meta.len
         }

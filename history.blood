@@ -1,0 +1,31 @@
+/// The log of what was cleaned up, so that there is always an answer to "where did that go?".
+namespace bigstuff
+
+pub fn history_file(home: str) -> str { "$home/Library/Logs/bigstuff.log" }
+
+/// `2026-12-31T00:30:00Z  cleaned  1.2G  deps  /path (what it said about it)`
+pub fn history_line(item: Item, outcome: Outcome, now: std.time.Timestamp) -> str {
+    let what = match outcome { .Cleaned => "cleaned", .Skipped => "skipped", .Failed { .. } | .Kept { .. } => "kept   " }
+    let name = match item.target { .Path | .Tree { .. } => item.path.to_str_lossy(), .Image { .. } | .Volume { .. } | .BuildCache => item.label.clone() }
+    let note = match outcome {
+        .Failed { why } | .Kept { why } => why.clone(),
+        .Cleaned | .Skipped => if item.work.len() > 0 { item.work.clone() } else { item.note.clone() },
+    }
+    let time = std.time.format_datetime_utc(std.time.utc(std.time.Timestamp { ns: now.ns / 1_000_000_000 * 1_000_000_000 }))
+    "$time  $what  ${short_size(item.bytes)}  ${item.kind.label()}  ${on_one_line(name)}${if note.len() > 0 { "  (${on_one_line(note)})" } else { "" }}\n"
+}
+
+/// `text` without anything that starts a new line, so that no name can pass for a line of its own.
+priv fn on_one_line(text: str) -> str { std.text.join(std.text.join(terminal.sanitize(text).split("\n"), " ").split("\r"), " ") }
+
+/// Adds a line. Returns whether that worked; a full disk is no reason not to clean up.
+pub fn write_history(home: str, line: str) -> bool needs { std.sys.Fs } {
+    if home.len() == 0 { return false }
+    try {
+        std.sys.Fs.make_dir_all("$home/Library/Logs")?
+        let fd = std.sys.Fs.open(history_file(home), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

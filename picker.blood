@@ -160,6 +160,24 @@ priv fn Picker.mark(mut p: Picker, id: u64, on: bool) {
     for n in parts { p.count_in(n) }
 }
 
+/// Notes that an item holds someone's own work. A mark from before that was known is taken away.
+priv fn Picker.warn(mut p: Picker, id: u64, why: str) {
+    p.mark(id, false)
+    p.count_out(id)
+    p.items[id].careful = true
+    p.items[id].work = why.clone()
+    p.count_in(id)
+}
+
+/// Notes that a tool made an item after all, unless something else was found in it.
+priv fn Picker.clear_warning(mut p: Picker, id: u64) {
+    if p.items[id].work != CHECKING { return }
+    p.count_out(id)
+    p.items[id].careful = false
+    p.items[id].work = ""
+    p.count_in(id)
+}
+
 /// Notes that an item that is on the screen already is inside a worktree.
 priv fn Picker.put_inside(mut p: Picker, id: u64, tree: u64) {
     if p.items[id].inside is .Some(_) { return }
@@ -190,6 +208,10 @@ pub fn Picker.take(mut p: Picker, mut b: Board) -> bool {
     b.gone.clear()
     for pair in b.nested { p.put_inside(pair.0, pair.1) }
     b.nested.clear()
+    for w in b.warned { p.warn(w.0, w.1) }
+    b.warned.clear()
+    for id in b.cleared { p.clear_warning(id) }
+    b.cleared.clear()
     for s in b.sizes { p.take_size(s) }
     b.sizes.clear()
     let results = std.mem.take(mut b.results)
@@ -239,6 +261,7 @@ priv fn Picker.take_result(mut p: Picker, id: u64, outcome: Outcome) {
         }
         .Skipped => p.set_state(id, .Idle),
         .Failed { why } => p.set_state(id, .Failed { why: why.clone() }),
+        .Kept { why } => { p.warn(id, why); p.set_state(id, .Failed { why: why.clone() }) }
     }
     for i in p.parts(id) {
         if gone { p.mark(i, false); p.set_state(i, .Gone) } else if p.states[i] is .Cleaning { p.set_state(i, .Idle) }

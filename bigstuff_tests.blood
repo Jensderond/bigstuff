@@ -116,11 +116,12 @@ test "finds what can be made again, with its size, and leaves out what git track
         write("$root/lib/package.json", 2)?
         write("$root/lib/dist/committed.js", 90_000)?
         write("$root/lib/.cache/blob", 70_000)?
+        write("$root/lib/fixture.log", 70_000)?
         write("$root/lib/.gitignore", 1)?
         write("$root/src/vendor/ours.php", 90_000)?
         std.sys.Fs.symlink("$root/app/node_modules", "$root/lib/node_modules")?
         git("$root/lib", ["init", "-q"])?
-        git("$root/lib", ["add", "dist", "package.json"])?
+        git("$root/lib", ["add", "dist", "package.json", "fixture.log"])?
 
         let found = surveyed(root, "")
         let bytes: Map<str, u64> = Map.new()
@@ -338,7 +339,7 @@ test "the kernel tells where programs run and how full the disk is" {
 }
 
 test "work that git got to know since the list was made is not deleted" {
-    provide { std.sys.Host, MacSys, std.os.Libc } {
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys } {
         let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.sys.Fs.resolve(tmp.path())?
@@ -348,11 +349,137 @@ test "work that git got to know since the list was made is not deleted" {
         git("$root/app", ["init", "-q"])?
         git("$root/app", ["add", "web/dist"])?
         let item = Item { kind: .Build, path: std.path.OsPath.from_str("$root/app/web/dist") }
-        assert clean(item, "") is .Err(why) && why.contains("git")
+        assert clean(item, "") is .Err(.Failed { why }) && why.contains("git")
+        write("$root/app/kept.log", 5)?
+        git("$root/app", ["add", "kept.log"])?
+        assert clean(Item { kind: .Log, path: std.path.OsPath.from_str("$root/app/kept.log") }, "") is .Err(_)
+        assert std.sys.Fs.stat("$root/app/kept.log")?.len == 5
         assert std.sys.Fs.exists("$root/app/web/dist/x")?
         assert clean(Item { kind: .Deps, path: std.path.OsPath.from_str("$root/app/web/node_modules") }, "") is .Ok(_)
-        assert clean(Item { kind: .Build, path: std.path.OsPath.from_str("$root/loose/dist") }, "") is .Ok(_)
+        assert clean(Item { kind: .Build, careful: true, path: std.path.OsPath.from_str("$root/loose/dist") }, "") is .Ok(_)
         assert !std.sys.Fs.exists("$root/app/web/node_modules")? && !std.sys.Fs.exists("$root/loose/dist")?
+    }
+}
+
+test "what may be someone's own work is told apart" {
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        for path in ["app/dist/a", "app/build/b", "app/star/out/c", "app/node_modules/d", "app/w*/dist/e", "loose/dist/f", "loose/vendor/composer/installed.json", "loose/node_modules/g", "loose/target/CACHEDIR.TAG"] { write("$root/$path", 1)? }
+        std.sys.write_text("$root/app/.gitignore", "/dist\nstar/out/*\n")?
+        git("$root/app", ["init", "-q"])?
+        let paths: Vec<str> = [
+            "$root/app/dist", "$root/app/build", "$root/app/star/out", "$root/app/node_modules", "$root/app/w*/dist",
+            "$root/loose/dist", "$root/loose/vendor", "$root/loose/node_modules", "$root/loose/target",
+        ]
+        let repos: Vec<str> = ["$root/app"]
+        let own = [why.len() > 0 for why in find_own(paths.view_of(), repos.view_of(), root)]
+        assert own == [false, true, false, false, true, true, false, false, false]
+        for i in 0..paths.len() { assert own_reason(paths[i]).len() > 0 == own[i] }
+        // A git that fails settles nothing.
+        write("$root/app/.git/index", 5)?
+        assert own_reason("$root/app/dist").len() > 0
+
+        // Nobody was warned about this one, so it stays, until it is chosen again as what it is.
+        let item = Item { kind: .Build, path: std.path.OsPath.from_str("$root/loose/dist") }
+        assert clean(item, "") is .Err(.Kept { .. })
+        assert std.sys.Fs.exists("$root/loose/dist/f")?
+        assert clean(Item { careful: true, ..item.clone() }, "") is .Ok(_)
+        assert !std.sys.Fs.exists("$root/loose/dist")?
+        assert clean(item, "") is .Ok(_)
+    }
+}
+
+test "a clone with unpushed work in a dependency is found" {
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        write("$root/origin/file", 1)?
+        git("$root/origin", ["init", "-q", "-b", "main"])?
+        git("$root/origin", ["add", "-A"])?
+        git("$root/origin", ["commit", "-qm", "one"])?
+        let vendor = "$root/app/vendor"
+        write("$vendor/composer/installed.json", 1)?
+        let item = Item { kind: .Deps, path: std.path.OsPath.from_str(vendor) }
+        for name in ["pushed", "stashed", "detached", "changed"] {
+            git("$root", ["clone", "-q", "$root/origin", "$vendor/a/$name"])?
+            assert !has_own_commits("$vendor/a/$name")
+        }
+        assert clones_in(item.path).len() == 4
+        write("$vendor/a/stashed/file", 9)?
+        git("$vendor/a/stashed", ["stash", "-q"])?
+        git("$vendor/a/detached", ["checkout", "-q", "--detach"])?
+        assert !has_own_commits("$vendor/a/detached")
+        git("$vendor/a/detached", ["commit", "-q", "--allow-empty", "-m", "two"])?
+        write("$vendor/a/changed/new", 1)?
+        for name in ["stashed", "detached", "changed"] { assert has_own_commits("$vendor/a/$name") }
+        assert has_own_commits("$root/origin") && has_own_commits("$root/nowhere")
+
+        assert clean(item, "") is .Err(.Kept { why }) && why.starts_with("unpushed work in a/")
+        assert std.sys.Fs.exists("$vendor/a/changed/new")?
+        // The tools' own clones in a cache are not looked at.
+        assert !is_clone_in(Item { kind: .Cache, path: item.path.clone() }, "$vendor/a/changed")
+    }
+}
+
+test "a warning takes the mark away, and needs a choice of its own" {
+    let p = sample()
+    key(mut p, 'a')
+    let b = Board { phase: .Done }
+    b.count = 4
+    b.warned = [(1, "unpushed work in x")]
+    let _ = p.take(mut b)
+    assert p.marked == [true, false, true, false] && p.items[1].careful
+    let app = tui.TestApp.new<Msg>(48, 30)
+    app.draw { mut v => p.draw(mut v) }
+    assert app.contains("◇ b/target") && app.contains("unpushed work in x")
+    // The same when it only turns out while cleaning up.
+    key(mut p, terminal.KEY_ENTER)
+    key(mut p, 'y')
+    b.results.push((0, .Kept { why: "git does not ignore it" }))
+    let _ = p.take(mut b)
+    assert p.states[0] is .Failed { .. } && p.items[0].careful && p.cleaned == 0
+}
+
+test "a folder is careful until git has been asked" {
+    let p = sample()
+    let b = Board { phase: .Done }
+    b.count = 4
+    let item = Item { kind: .Build, path: std.path.OsPath.from_str("/r/d/dist"), label: "d/dist", careful: true, work: CHECKING.clone(), bytes: 50 * 1_048_576, known: .Fully }
+    let first = b.add([item.clone(), item.clone()])
+    let _ = p.take(mut b)
+    key(mut p, 'a')
+    assert !p.marked[first] && !p.marked[first + 1]
+    b.warned = [(first + 1, "unpushed work in x")]
+    b.cleared = [first, first + 1]
+    let _ = p.take(mut b)
+    // What was found in the meantime stays.
+    assert !p.items[first].careful && p.items[first].work == "" && p.items[first + 1].careful
+    key(mut p, 'a')
+    assert p.marked[first] && !p.marked[first + 1]
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys } {
+        // Choosing it by hand before that does not skip the question.
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write("${tmp.path()}/dist/x", 1)?
+        assert clean(Item { path: std.path.OsPath.from_str("${tmp.path()}/dist"), ..item.clone() }, "") is .Err(.Kept { .. })
+    }
+}
+
+test "the log of what was cleaned up" {
+    let item = Item { kind: .Deps, path: std.path.OsPath.from_str("/r/a\nb/vendor"), bytes: 45 * 1_048_576 }
+    let at = std.time.Timestamp { ns: 1_798_675_200_123_456_789 }
+    let line = history_line(item, .Cleaned, at)
+    assert line.starts_with("20") && line.contains("Z  cleaned  45M  deps  /r/a") && line.split("\n").len() == 2 && !line.contains(".123")
+    assert history_line(item, .Kept { why: "in use" }, at).contains("  kept     45M  deps") && history_line(item, .Kept { why: "in use" }, at).ends_with("(in use)\n")
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        assert write_history(tmp.path(), "one\n") && write_history(tmp.path(), "two\n")
+        assert std.sys.Fs.read_text(history_file(tmp.path()))? == "one\ntwo\n"
+        assert !write_history("", "x")
     }
 }
 
@@ -375,7 +502,7 @@ test "a hard-linked file counts only when every name of it goes" {
 }
 
 test "cleaning never follows a symlink" {
-    provide { std.sys.Host, MacSys, std.os.Libc } {
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys } {
         let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -409,7 +536,7 @@ test "what goes along with a worktree" {
 }
 
 test "only a finished worktree is offered, and only git removes it" {
-    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys } {
         let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.sys.Fs.resolve(tmp.path())?
@@ -606,12 +733,14 @@ test "all news gets to the screen, once" {
     let _ = b.add([Item { kind: .Deps, path: std.path.OsPath.from_str("/r") }])
     b.gone = [0]
     b.nested = [(0, 1)]
+    b.warned = [(0, "w")]
+    b.cleared = [0]
     b.sizes = [SizeNow { id: 0, bytes: 1, newest_ns: 1, done: true }]
     b.results.push((0, .Cleaned))
     let first = b.take_news()
-    assert first.fresh.len() == 1 && first.gone.len() == 1 && first.nested.len() == 1 && first.sizes.len() == 1 && first.results.len() == 1
+    assert first.fresh.len() == 1 && first.gone.len() == 1 && first.nested.len() == 1 && first.warned.len() == 1 && first.cleared.len() == 1 && first.sizes.len() == 1 && first.results.len() == 1
     let second = b.take_news()
-    assert second.fresh.is_empty() && second.gone.is_empty() && second.nested.is_empty() && second.sizes.is_empty() && second.results.is_empty()
+    assert second.fresh.is_empty() && second.gone.is_empty() && second.nested.is_empty() && second.warned.is_empty() && second.cleared.is_empty() && second.sizes.is_empty() && second.results.is_empty()
     // What is not a piece of news stays, and so does the count that gives new items their ids.
     assert second.count == 1 && second.phase is .Measuring && second.kept == "k" && second.docker == "d" && second.unreadable == 3 && second.disk.free == 4
 }

@@ -50,16 +50,13 @@ What still takes time is measuring sizes:
 - **First run** — Without remembered sizes, projects can show below the home
   caches for a few seconds.
 
-## Before Going Public
+## Safety and Configuration
 
-The first public version is for macOS only; Linux is untested.
-
-- **Safety** — A dry run, a log of what was deleted, a list of folders to never
-  touch, and an optional move to the Trash.
-- **Configuration** — Rules in a file. The `kache` rule and the list of home
-  caches are hardcoded now.
-- **Project setup** — An own repository, a README, a license, CI, and a Homebrew
-  install.
+- **A list of folders to never touch** — And an optional move to the Trash.
+- **Rules in a file** — The rule for `kache` and the list of home caches are
+  hardcoded now.
+- **Other systems** — Linux and Intel Macs are untested.
+- **Homebrew** — Install with `brew`.
 
 > [!caution]
 >
@@ -89,6 +86,9 @@ Keep these in mind when changing the code:
   through the methods of `Picker`, or the totals go wrong.
 - **Check again before deleting** — A list can be open for hours, so `clean`
   asks once more whether Git tracks a folder or a worktree is still finished.
+- **Not tracked is not the same as not yours** — Someone can have a new `build`
+  folder that was never committed. Folders with such common names are only
+  ordinary items when Git ignores all of it.
 - **Quiet folders** — The search skips folders without subfolders and logs while
   they are unchanged. Change `QUIET_HEAD` in `sizes.blood` when the rules for
   logs or generated folders change.

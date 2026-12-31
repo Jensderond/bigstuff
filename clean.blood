@@ -36,22 +36,49 @@ pub fn is_kache(item: Item) -> bool {
     item.kind is .Cache && std.bytes.eq(item.path.file_name() ?? b"", "kache")
 }
 
-/// Cleans up one item; the error says why it could not.
-pub fn clean(item: Item, home: str) -> Result<(), str> needs { MacSys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+/// Why something was not cleaned up. `Kept` means that it may hold someone's own work; choosing it
+/// again, now that it is marked as such, does clean it up.
+pub enum Refusal { Failed { why: str }, Kept { why: str } }
+
+priv fn or_failed(result: Result<(), str>) -> Result<(), Refusal> {
+    match result { .Ok(_) => .Ok(()), .Err(why) => .Err(.Failed { why: why.clone() }) }
+}
+
+/// Why `item` may hold work that is nowhere else, for one that nobody was warned about yet.
+priv fn unexpected_work(item: Item) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.tasks.Tasks, walk.DarwinBulkSys } {
+    if item.careful && item.work != CHECKING || !(item.kind is .Deps | .Build | .Tree) { return "" }
+    // Gone already, so there is nothing to lose.
+    if !(std.sys.Fs.exists(item.path.to_str_lossy()) ?? true) { return "" }
+    if !(item.kind is .Tree) {
+        let own = own_reason(item.path.to_str_lossy())
+        if own.len() > 0 { return own }
+    }
+    for dir in clones_in(item.path) { if is_clone_in(item, dir) && has_own_commits(dir) { return work_text(item, dir) } }
+    ""
+}
+
+/// Cleans up one item; the error says why it could not. All that could have changed while the list was
+/// on screen is checked again.
+pub fn clean(item: Item, home: str) -> Result<(), Refusal>
+    needs { MacSys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let work = unexpected_work(item)
+    if work.len() > 0 { return .Err(.Kept { why: work }) }
     match item.target {
         .Path => {}
-        .Tree { repo } => return remove_worktree(repo, item, home),
-        .Image { .. } | .Volume { .. } | .BuildCache => return remove_docker(item.target),
+        .Tree { repo } => return or_failed(remove_worktree(repo, item, home)),
+        .Image { .. } | .Volume { .. } | .BuildCache => return or_failed(remove_docker(item.target)),
     }
+    or_failed(clean_path(item))
+}
+
+priv fn clean_path(item: Item) -> Result<(), str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     try {
-        if item.kind is .Log { clean_log(item.path)? }
-        else if is_kache(item) {
+        if is_kache(item) {
             let _ = std.sys.Process.run(std.sys.Command { args: ["clean", "--cache", "--yes"], ..std.sys.command("kache") })?
         }
         else {
-            // Asked again, as a lot can happen while a list is on screen.
-            if is_tracked(item.path.to_str_lossy()) { return .Err("kept: git tracks files in it") }
-            remove_dir(item.path)?
+            if is_tracked(item.path.to_str_lossy()) { return .Err(if item.kind is .Log { "kept: git tracks it" } else { "kept: git tracks files in it" }) }
+            if item.kind is .Log { clean_log(item.path)? } else { remove_dir(item.path)? }
         }
         .Ok(())
     } catch {

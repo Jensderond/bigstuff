@@ -268,7 +268,7 @@ priv fn Picker.remark(p: Picker, id: u64) -> str {
         .Failed { why } => why.clone(),
         .Cleaning => "cleaning up…",
         .Gone => "cleaned up",
-        .Idle => p.items[id].note.clone(),
+        .Idle => if p.items[id].work.len() > 0 { p.items[id].work.clone() } else { p.items[id].note.clone() },
     }
 }
 

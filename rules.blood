@@ -113,10 +113,8 @@ pub fn owner_of(path: str, repos: Map<str, bool>, root: str) -> str {
     root.clone()
 }
 
-/// For each of `paths` whether git tracks anything inside, so deleting it would delete work. Any doubt,
-/// such as a git that fails, counts as tracked; only "not a git repository" does not. Looks once per
-/// repository, of which `repos` are the known ones.
-pub fn find_tracked(paths: [str], repos: [str], root: str) -> Vec<bool> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+/// The positions of `paths` per repository, of which `repos` are the known ones; `root` stands for none.
+priv fn group_by_repo(paths: [str], repos: [str], root: str) -> Vec<(str, Vec<u64>)> {
     let known: Map<str, bool> = Map.new()
     for r in repos { known.insert(r.clone(), true) }
     let at: Map<str, u64> = Map.new()
@@ -128,10 +126,68 @@ pub fn find_tracked(paths: [str], repos: [str], root: str) -> Vec<bool> needs { 
             groups.push((owner, [i]))
         }
     }
+    groups
+}
+
+/// For each of `paths` whether git tracks anything inside, so deleting it would delete work. Any doubt,
+/// such as a git that fails, counts as tracked; only "not a git repository" does not. Looks once per
+/// repository, of which `repos` are the known ones.
+pub fn find_tracked(paths: [str], repos: [str], root: str) -> Vec<bool> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let groups = group_by_repo(paths, repos, root)
     let answers = std.tasks.par_map(groups.view_of(), { group => tracked_in(group.0, [paths[i].clone() for i in group.1]) })
     let tracked = [true for _ in paths]
     for g in 0..groups.len() { for n in 0..groups[g].1.len() { tracked[groups[g].1[n]] = answers[g][n] } }
     tracked
+}
+
+/// What the screen says about a folder as long as `find_own` has not settled it.
+pub const CHECKING: str = "checking with git…"
+
+/// Whether people also give their own folders this name. Nobody writes a `node_modules` by hand.
+pub fn is_common_name(path: str) -> bool {
+    one_of(std.path.OsPath.from_str(path).file_name() ?? b"", ["dist", "build", "out", "target", "vendor"])
+}
+
+/// For each of `paths`, none of which git tracks, why it may still be someone's own work, or nothing
+/// when a tool made it. In a repository that is so when git ignores all of it.
+pub fn find_own(paths: [str], repos: [str], root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let asked = [i for i in 0..paths.len if is_common_name(paths[i])]
+    let common = [paths[i].clone() for i in asked]
+    let groups = group_by_repo(common.view_of(), repos, root)
+    let answers = std.tasks.par_map(groups.view_of(), { group => own_in(group.0, [common[i].clone() for i in group.1]) })
+    let why = ["" for _ in paths]
+    for g in 0..groups.len() { for n in 0..groups[g].1.len() { why[asked[groups[g].1[n]]] = answers[g][n].clone() } }
+    why
+}
+
+priv const NOT_IGNORED: str = "git does not ignore it"
+priv const NOT_IN_GIT: str = "not in git, maybe your own"
+
+priv fn own_in(repo: str, paths: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if is_outside_git(repo) { return [if is_made_by_tool(p) { "" } else { NOT_IN_GIT.clone() } for p in paths] }
+    let inner = [if p.starts_with("$repo/") { p[repo.len() + 1..p.len()].clone() } else { p.clone() } for p in paths]
+    // What git neither tracks nor ignores; a folder with only such files as one name with a slash.
+    let args: Vec<str> = [
+        "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0", "git", "--literal-pathspecs", "-C", repo.clone(),
+        "ls-files", "-z", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "--",
+    ]
+    for p in inner { args.push(p.clone()) }
+    let git = std.sys.Command { args, ..std.sys.command("/usr/bin/env") }
+    let listed = try { std.sys.Process.run(git)?.stdout } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return [NOT_IGNORED.clone() for _ in paths],
+    }
+    let names = listed.split("\0")
+    let why = ["" for _ in paths]
+    for i in 0..inner.len() {
+        for name in names { if name == inner[i] || name.starts_with("${inner[i]}/") { why[i] = NOT_IGNORED.clone(); break } }
+    }
+    why
+}
+
+/// Whether a folder without git has the file that Cargo, Composer or Go leaves in what they make.
+priv fn is_made_by_tool(path: str) -> bool needs { std.sys.Fs } {
+    for name in ["CACHEDIR.TAG", "composer/installed.json", "modules.txt"] { if std.sys.Fs.exists("$path/$name") ?? false { return true } }
+    false
 }
 
 /// Reads the index of `repo`, and asks git when that does not settle it.
@@ -161,14 +217,41 @@ pub fn ask_tracked(repo: str, inner: [str]) -> Vec<bool> needs { std.sys.Process
     tracked
 }
 
-/// Whether git tracks anything in `path` at this moment, by the nearest repository above it.
-pub fn is_tracked(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+/// The nearest repository above `path`. A folder that cannot be looked into counts as one.
+priv fn repo_above(path: str) -> Option<str> needs { std.sys.Fs } {
     let end = path.len()
     while end > 0 {
         end -= 1
         if path.byte(end) != '/' { continue }
         let dir = path[0..end].clone()
-        if std.sys.Fs.exists("$dir/.git") ?? true { return tracked_in(dir, [path.clone()])[0] }
+        if std.sys.Fs.exists("$dir/.git") ?? true { return .Some(dir) }
+    }
+    .None
+}
+
+/// Whether git tracks anything in `path` at this moment.
+pub fn is_tracked(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if repo_above(path) is .Some(repo) { tracked_in(repo, [path.clone()])[0] } else { false }
+}
+
+/// Why `path` may be someone's own work at this moment, or nothing when a tool made it.
+pub fn own_reason(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !is_common_name(path) { return "" }
+    if repo_above(path) is .Some(repo) { own_in(repo, [path.clone()])[0].clone() }
+    else if is_made_by_tool(path) { "" } else { NOT_IN_GIT.clone() }
+}
+
+/// Whether the clone at `dir` has something that no remote has: a change, a commit or a stash. Any
+/// doubt counts as so.
+pub fn has_own_commits(dir: str) -> bool needs { std.sys.Process } {
+    for question in [
+        "status --porcelain", "rev-list -1 HEAD --branches --not --remotes", "for-each-ref --count=1 refs/stash",
+    ] {
+        let args: Vec<str> = ["LC_ALL=C", "GIT_OPTIONAL_LOCKS=0", "git", "-C", dir.clone()]
+        for word in question.split(" ") { args.push(word.clone()) }
+        let git = std.sys.Command { args, ..std.sys.command("/usr/bin/env") }
+        let answer = try { std.sys.Process.run(git)?.stdout } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return true }
+        if answer.len() > 0 { return true }
     }
     false
 }
