@@ -123,9 +123,14 @@ It also finds:
 
 ### Light and dark
 
-Bigstuff follows the background of your terminal. It looks like
-[Vitals](https://github.com/Jensderond/vitals), a system monitor by the same
-maker.
+Bigstuff follows the background of your terminal, also when that changes while it
+is open.
+
+## Related projects
+
+- **[Vitals](https://github.com/Jensderond/vitals)** — A system monitor with the
+  same look, for Linux and macOS. It shows which apps use your CPU and memory,
+  and finds programs you forgot about.
 
 ## Building from source
 
