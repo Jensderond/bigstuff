@@ -123,8 +123,8 @@ It also finds:
 
 ### Light and dark
 
-Bigstuff follows the background of your terminal, also when that changes while it
-is open.
+Bigstuff follows the background of your terminal, also when that changes while
+it is open.
 
 ## Related projects
 
