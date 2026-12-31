@@ -85,6 +85,7 @@ priv fn Picker.draw_header(p: Picker, mut v: tui.View<Msg>, skin: Skin) {
         else if p.busy > 0 { "cleaning, ${p.busy} to go" }
         else if p.phase is .Searching { "searching…" }
         else if p.phase is .Measuring { "measuring…" }
+        else if p.notice.len() > 0 { p.notice.clone() }
         else { "bigstuff" }
     v.row(ONE_LINE) { mut v =>
         v.text_untrusted(p.title, .{ width: .Fill, cut: .Middle, bold: true, foreground: skin.ink })

@@ -27,13 +27,24 @@ Bigstuff runs on macOS 15 or newer on Apple Silicon.
 curl -fsSL https://github.com/Jensderond/bigstuff/releases/latest/download/install.sh | sh
 ```
 
-This puts one file, `bigstuff`, in `~/.local/bin`. Run the same command again to
-update. Set `BIGSTUFF_DIR` to install somewhere else.
+This puts one file, `bigstuff`, in `~/.local/bin`. Delete that file to
+uninstall. Set `BIGSTUFF_DIR` to install somewhere else.
 
 You can also get the files from the
 [releases](https://github.com/Jensderond/bigstuff/releases). Apple hasn't
 notarized the program, so macOS can block it when you download it with a
 browser. The command above doesn't have that problem.
+
+### Updates
+
+Bigstuff keeps itself up to date. When you open the list, it asks GitHub for the
+newest version, at most once an hour. It downloads a new version in the
+background and says so at the top of the screen, and you get it the next time
+you start Bigstuff.
+
+Run `bigstuff --update` to update right away. Set the environment variable
+`BIGSTUFF_NO_UPDATE=1` to turn off the automatic updates. A copy that you built
+from source never updates itself.
 
 ## Usage
 
@@ -66,6 +77,7 @@ These options change what you see:
 | `-s`, `--size MB`  | Only show what is larger than this, 10 by default   |
 | `-p`, `--projects` | Leave out Docker and the caches in your home folder |
 | `-l`, `--list`     | Print the list and exit, without deleting anything  |
+| `--update`         | Install the newest version                          |
 
 ### What it finds
 
@@ -135,9 +147,9 @@ blood lint
 blood test
 ```
 
-To release a version, change it in `package.blood` and `main.blood`, and push a
-tag such as `v0.4.0` with the release notes as its message. The
-[roadmap](ROADMAP.md) has the plans and what we learned so far.
+To release a version, change it in `package.blood`, `main.blood`, and
+`update.blood`, and push a tag such as `v0.5.0` with the release notes as its
+message. The [roadmap](ROADMAP.md) has the plans and what we learned so far.
 
 ## License
 

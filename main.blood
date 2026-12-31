@@ -7,7 +7,7 @@ const GB: u64 = 1_073_741_824
 priv const CLEANERS: u64 = 4
 
 @derive(cli.Command)
-@cli.Command(name: "bigstuff", version: "0.4.0", about: "Find dependencies, builds, caches, logs, worktrees and Docker leftovers that take up space, and choose what to clean up.")
+@cli.Command(name: "bigstuff", version: "0.5.0", about: "Find dependencies, builds, caches, logs, worktrees and Docker leftovers that take up space, and choose what to clean up.")
 pub struct Args {
     @cli.Command(short: "s", value_name: "MB", default: "10", help: "only show what is larger than this")
     size: u32,
@@ -15,6 +15,10 @@ pub struct Args {
     list: bool,
     @cli.Command(short: "p", help: "projects only: leave out Docker and the caches in your home folder")
     projects: bool,
+    @cli.Command(help: "install the newest version")
+    update: bool,
+    @cli.Command(hidden: true)
+    update_quietly: bool,
     @cli.Command(positional: true, value_name: "DIR", help: "where to search (default: this folder)")
     dir: Option<str>,
 }
@@ -197,6 +201,8 @@ pub fn run(args: Args) -> u8
         MacSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
         std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, walk.DarwinBulkSys,
     } fails { std.sys.IoError } {
+    if args.update { return update_now() }
+    if args.update_quietly { return update_quietly() }
     let asked = args.dir ?? "."
     let resolved: Option<str> = try {
         let path = std.sys.Fs.resolve(asked)?
@@ -231,9 +237,14 @@ pub fn run(args: Args) -> u8
     let jobs = std.sync.Channel.new<Job>(0)
     defer std.sync.Channel.release(move jobs)
     let halt = std.sync.Atomic.new(false)
+    let notice = update_notice()
+    let checks = start_update_check() && notice.len() == 0
+    let told_in = update_file()
+    board.with { mut b => b.notice = notice.clone() }
     let before = read_disk(root)
     scope {
         let surveying = fork { survey(opts, board, stop, inbox, waker) }
+        let updating = fork { if checks { watch_update(told_in, board, stop, inbox, waker) } }
         let cleaning = fork {
             let _ = std.tasks.for_n_bounded<bool>(CLEANERS, CLEANERS, { _ => clean_loop(root, home, jobs, board, halt, inbox, waker); true })
         }
@@ -245,6 +256,7 @@ pub fn run(args: Args) -> u8
         std.tasks.Task.join_ok(move cleaning)
         let _ = board.with { mut b => p.take(mut b) }
         std.tasks.Task.join_ok(move surveying)
+        std.tasks.Task.join_ok(move updating)
     }
     let _ = std.sync.Mutex.into_inner(move board)
     say_goodbye(p, before)?

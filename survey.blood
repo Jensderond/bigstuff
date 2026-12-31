@@ -34,6 +34,8 @@ pub struct Board {
     /// Which worktrees are not in the list, and why there is nothing from Docker.
     pub kept: str = "",
     pub docker: str = "",
+    /// About a new version of this program.
+    pub notice: str = "",
     pub unreadable: u64 = 0,
 }
 
@@ -48,7 +50,7 @@ pub fn Board.add(mut b: Board, move items: Vec<Item>) -> u64 {
 /// Everything new since the last time, so that the board is only locked for a moment.
 pub fn Board.take_news(mut b: Board) -> Board {
     let news = std.mem.replace(mut b, Board {
-        count: b.count, phase: b.phase, disk: b.disk, kept: b.kept.clone(), docker: b.docker.clone(), unreadable: b.unreadable,
+        count: b.count, phase: b.phase, disk: b.disk, kept: b.kept.clone(), docker: b.docker.clone(), notice: b.notice.clone(), unreadable: b.unreadable,
     })
     news
 }

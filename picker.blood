@@ -65,6 +65,7 @@ pub struct Picker {
     pub disk: Disk = Disk {},
     pub kept: str = "",
     pub docker: str = "",
+    pub notice: str = "",
     pub look: Look = .Night,
     /// The time, set before every call, when the user last did something, and when rows last moved.
     pub clock: u64 = 0,
@@ -223,6 +224,7 @@ pub fn Picker.take(mut p: Picker, mut b: Board) -> bool {
     p.disk = b.disk
     p.kept = b.kept.clone()
     p.docker = b.docker.clone()
+    p.notice = b.notice.clone()
     let resting = if p.touched is .Some(at) { p.clock.saturating_sub(at) >= REST_NS } else { true }
     let due = p.items.len() > first || p.clock.saturating_sub(p.sorted) >= RESORT_NS || p.phase is .Done
     if resting && due && !p.asking { if p.stale { p.resort() } } else {

@@ -20,6 +20,8 @@ These work since version 0.3.0:
 - **Docker and DDEV** — Unused images, volumes, and build cache, each with the
   project it belongs to.
 - **Cleaning in the app** — Items show how it goes, and the list stays usable.
+- **Automatic updates** — As in Vitals. A small task wakes the screen when one
+  is in, because an idle screen is never drawn.
 - **The look of Vitals** — Big figures, a meter per kind, and a light and a dark
   version.
 

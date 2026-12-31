@@ -1,6 +1,6 @@
 name: CI
 
-# Tests every push. A tag such as v0.4.0 also publishes a release, with the message of the tag as its notes.
+# Tests every push. A tag such as v0.5.0 also publishes a release, with the message of the tag as its notes.
 on:
   push:
     branches: [main]
@@ -34,6 +34,11 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
+      # Only these builds update themselves.
+      - name: Mark as a release
+        run: |
+          sed -i.bak 's/^const RELEASE: bool = false$/const RELEASE: bool = true/' update.blood
+          grep -q '^const RELEASE: bool = true$' update.blood
       - run: blood build -o ./bigstuff
       - name: Try it
         run: |
