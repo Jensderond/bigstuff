@@ -1,0 +1,62 @@
+/// Cleaning up: directories and rotated logs are deleted, live logs emptied in place. Git removes
+/// worktrees, and Docker what it keeps.
+namespace bigstuff
+
+/// Deletes or empties a log. A live one is emptied, so a running process keeps its file handle,
+/// and one that is already gone counts as cleaned.
+priv fn clean_log(path: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        if is_rotated(path.file_name() ?? b"") {
+            std.sys.Fs.remove_os(path)?
+        } else {
+            let fd = std.sys.Fs.open_mode_os(path, .WriteOnlyNoFollow, 0o644)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 0)?
+        }
+    } catch {
+        std.sys.IoError { kind, path: at } => if !(kind is .NotFound) { fail std.sys.IoError { kind, path: at } },
+    }
+}
+
+/// Deletes the directory `path` and all in it. Never follows a symlink: one that took the
+/// directory's place since the scan is refused.
+priv fn remove_dir(path: std.path.OsPath) needs { std.os.Libc } fails { std.os.Errno } {
+    let leaf = path.file_name() ?? b""
+    if leaf.len == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    let parent = std.os.DirFd.open_dir_bytes(path.parent() ?? b"/")?
+    defer std.os.DirFd.close_quiet(move parent)
+    let meta = std.sys.stat_meta(parent.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?)
+    if !(meta.kind is .Dir) { fail std.os.Errno { code: std.os.ENOTDIR } }
+    parent.remove_tree_at_bytes(leaf)?
+}
+
+/// Whether `item` is the cache of kache, whose daemon keeps an index of it open: it has to empty
+/// the cache itself.
+pub fn is_kache(item: Item) -> bool {
+    item.kind is .Cache && std.bytes.eq(item.path.file_name() ?? b"", "kache")
+}
+
+/// Cleans up one item; the error says why it could not.
+pub fn clean(item: Item, home: str) -> Result<(), str> needs { MacSys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    match item.target {
+        .Path => {}
+        .Tree { repo } => return remove_worktree(repo, item, home),
+        .Image { .. } | .Volume { .. } | .BuildCache => return remove_docker(item.target),
+    }
+    try {
+        if item.kind is .Log { clean_log(item.path)? }
+        else if is_kache(item) {
+            let _ = std.sys.Process.run(std.sys.Command { args: ["clean", "--cache", "--yes"], ..std.sys.command("kache") })?
+        }
+        else {
+            // Asked again, as a lot can happen while a list is on screen.
+            if is_tracked(item.path.to_str_lossy()) { return .Err("kept: git tracks files in it") }
+            remove_dir(item.path)?
+        }
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { .Ok(()) } else { .Err(std.os.Errno { code }.message()) },
+        std.sys.IoError { kind, path } => .Err("${std.sys.IoError { kind, path }}"),
+        std.sys.Nonzero { output } => .Err("kache clean failed: ${output.stderr.trim()}"),
+    }
+}

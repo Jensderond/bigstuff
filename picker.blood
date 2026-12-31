@@ -1,0 +1,411 @@
+/// The state of the screen: what is in the list, what is marked, and what the keys do. It never touches
+/// the disk itself. What it wants cleaned up it puts in `queue`.
+namespace bigstuff
+
+@derive(Copy)
+pub enum Msg {
+    /// A tap on an item, by id, so that it is the one that was on screen.
+    Toggle { id: u64 },
+    Press { code: u32 },
+    Accept,
+    Cancel,
+    /// There is news on the board.
+    Tick,
+}
+
+pub enum State { Idle, Cleaning, Gone, Failed { why: str } }
+
+/// A number of items and their size.
+@derive(Copy, Eq)
+pub struct Sum { pub count: u64 = 0, pub bytes: u64 = 0 }
+
+priv fn Sum.add(mut s: Sum, bytes: u64) { s.count += 1; s.bytes += bytes }
+priv fn Sum.remove(mut s: Sum, bytes: u64) { s.count -= 1; s.bytes -= bytes }
+
+pub struct Picker {
+    pub title: str,
+    pub min_bytes: u64,
+    pub now_ns: i64,
+    /// The items by id, and for each whether it is marked and what is happening to it.
+    pub items: Vec<Item> = [],
+    pub marked: Vec<bool> = [],
+    pub states: Vec<State> = [],
+    /// Whether each item is in `batch`, and whether others are inside it; `nested` has the ids of those.
+    pub in_batch: Vec<bool> = [],
+    pub holds: Vec<bool> = [],
+    pub nested: Vec<u64> = [],
+    /// Kept up to date with every change, so that a frame does not have to count: what each tab holds,
+    /// what is marked, how much of that cannot be made again, and what failed.
+    pub tabs: [Sum; 7] = [Sum {}; 7],
+    pub chosen: Sum = Sum {},
+    pub chosen_careful: u64 = 0,
+    pub failed: u64 = 0,
+    /// The biggest item in `rows`.
+    pub most: u64 = 1,
+    /// Something changed that the order or the choice of `rows` depends on.
+    pub stale: bool = false,
+    /// The ids that the current tab shows, in order.
+    pub rows: Vec<u64> = [],
+    pub table: tui.kit.TableState = tui.kit.TableState.new(),
+    pub page: u64 = 10,
+    /// 0 shows everything, 1 to 6 one `Kind`.
+    pub tab: u64 = 0,
+    pub oldest_first: bool = false,
+    pub asking: bool = false,
+    /// Ids to clean up that nobody has picked up yet, and how many are not finished.
+    pub queue: Vec<u64> = [],
+    pub busy: u64 = 0,
+    /// What was chosen last, which stays on top with how it went until the user moves on.
+    pub batch: Vec<u64> = [],
+    /// The user wants to quit, but something is still being deleted.
+    pub leaving: bool = false,
+    pub cleaned: u64 = 0,
+    pub freed: u64 = 0,
+    pub phase: Phase = .Searching,
+    pub disk: Disk = Disk {},
+    pub kept: str = "",
+    pub docker: str = "",
+    pub look: Look = .Night,
+    /// The time, set before every call, when the user last did something, and when rows last moved.
+    pub clock: u64 = 0,
+    pub touched: Option<u64> = .None,
+    pub sorted: u64 = 0,
+    /// Taps before this moment were aimed at rows that have moved since.
+    pub taps_from: u64 = 0,
+    /// The rows that one step of the wheel scrolls.
+    pub wheel: u64 = 3,
+    /// What moves on screen: the big figure, the disk bar (in use, then chosen), how far cleaning up is,
+    /// and the meters. `lit` holds what was cleaned up a moment ago, and when.
+    pub figure: Glide = Glide {},
+    pub used: Glide = Glide {},
+    pub going: Glide = Glide {},
+    pub progress: Glide = Glide {},
+    pub meters: [Glide; 7] = [Glide {}; 7],
+    pub lit: Vec<(u64, u64)> = [],
+    /// Whether the last frame still had something on the move.
+    pub moving: bool = false,
+}
+
+pub const TAB_COUNT: u64 = 7
+pub const TABS: [str; 7] = ["All", "Dependencies", "Builds", "Caches", "Logs", "Worktrees", "Docker"]
+/// Rows only move by themselves when the user has not touched anything for this long.
+priv const REST_NS: u64 = 2_000_000_000
+priv const RESORT_NS: u64 = 1_000_000_000
+priv const TAP_NS: u64 = 500_000_000
+
+pub fn Picker.new(title: str, min_bytes: u64, now_ns: i64) -> Picker { Picker { title: title.clone(), min_bytes, now_ns } }
+
+priv fn tab_of(kind: Kind) -> u64 {
+    match kind { .Deps => 1, .Build => 2, .Cache => 3, .Log => 4, .Tree => 5, .Docker => 6 }
+}
+
+/// Whether an item is worth a row: big enough, or perhaps so.
+pub fn Picker.shows(p: Picker, id: u64) -> bool {
+    if p.states[id] is .Gone { return p.in_batch[id] }
+    if p.states[id] is .Cleaning | .Failed { .. } { return true }
+    p.items[id].bytes > p.min_bytes || p.items[id].known is .Not | .Partly
+}
+
+/// Takes an item out of the totals before it changes, and `count_in` puts it back after.
+priv fn Picker.count_out(mut p: Picker, id: u64) {
+    let bytes = p.items[id].bytes
+    if p.states[id] is .Failed { .. } { p.failed -= 1 }
+    if p.counts(id) {
+        // The size of a worktree includes what is inside it.
+        if p.items[id].inside is .None { p.tabs[0].remove(bytes) } else { p.tabs[0].remove(0) }
+        p.tabs[tab_of(p.items[id].kind)].remove(bytes)
+    }
+    if p.marked[id] {
+        if !p.goes_along(id) { p.chosen.remove(bytes) }
+        if p.items[id].careful { p.chosen_careful -= 1 }
+    }
+}
+
+priv fn Picker.count_in(mut p: Picker, id: u64) {
+    let bytes = p.items[id].bytes
+    if p.states[id] is .Failed { .. } { p.failed += 1 }
+    if p.counts(id) {
+        if p.items[id].inside is .None { p.tabs[0].add(bytes) } else { p.tabs[0].add(0) }
+        p.tabs[tab_of(p.items[id].kind)].add(bytes)
+    }
+    if p.marked[id] {
+        if !p.goes_along(id) { p.chosen.add(bytes) }
+        if p.items[id].careful { p.chosen_careful += 1 }
+    }
+}
+
+priv fn Picker.counts(p: Picker, id: u64) -> bool { !(p.states[id] is .Gone) && p.shows(id) }
+
+/// The items inside `id`, which is a worktree when there are any.
+priv fn Picker.parts(p: Picker, id: u64) -> Vec<u64> {
+    if !p.holds[id] { return [] }
+    [n for n in p.nested if p.items[n].inside is .Some(t) && t == id]
+}
+
+priv fn Picker.set_state(mut p: Picker, id: u64, move state: State) {
+    p.count_out(id)
+    p.states[id] = move state
+    p.count_in(id)
+    p.stale = true
+}
+
+/// Marks or clears one item. What is inside a marked worktree goes along with it, so that counts anew.
+priv fn Picker.mark(mut p: Picker, id: u64, on: bool) {
+    if p.marked[id] == on { return }
+    let parts = p.parts(id)
+    for n in parts { p.count_out(n) }
+    p.count_out(id)
+    p.marked[id] = on
+    p.count_in(id)
+    for n in parts { p.count_in(n) }
+}
+
+/// Notes that an item that is on the screen already is inside a worktree.
+priv fn Picker.put_inside(mut p: Picker, id: u64, tree: u64) {
+    if p.items[id].inside is .Some(_) { return }
+    p.count_out(id)
+    p.items[id].inside = .Some(tree)
+    p.count_in(id)
+    p.nested.push(id)
+    p.holds[tree] = true
+    p.stale = true
+}
+
+/// Takes the news from the board. Returns whether the screen has to close now.
+pub fn Picker.take(mut p: Picker, mut b: Board) -> bool {
+    let first = p.items.len()
+    let fresh = std.mem.take(mut b.fresh)
+    for item in move fresh {
+        if item.inside is .Some(_) { p.nested.push(p.items.len()) }
+        p.items.push(move item)
+        p.marked.push(false)
+        p.states.push(.Idle)
+        p.in_batch.push(false)
+        p.holds.push(false)
+        p.count_in(p.items.len() - 1)
+        p.stale = true
+    }
+    for n in p.nested { if n >= first && p.items[n].inside is .Some(t) { p.holds[t] = true } }
+    for id in b.gone { if p.states[id] is .Idle { p.mark(id, false); p.set_state(id, .Gone) } }
+    b.gone.clear()
+    for pair in b.nested { p.put_inside(pair.0, pair.1) }
+    b.nested.clear()
+    for s in b.sizes { p.take_size(s) }
+    b.sizes.clear()
+    let results = std.mem.take(mut b.results)
+    for result in move results {
+        let (id, outcome) = move result
+        p.take_result(id, outcome)
+    }
+    p.phase = b.phase
+    p.disk = b.disk
+    p.kept = b.kept.clone()
+    p.docker = b.docker.clone()
+    let resting = if p.touched is .Some(at) { p.clock.saturating_sub(at) >= REST_NS } else { true }
+    let due = p.items.len() > first || p.clock.saturating_sub(p.sorted) >= RESORT_NS || p.phase is .Done
+    if resting && due && !p.asking { if p.stale { p.resort() } } else {
+        // Someone is choosing: what is new goes to the end, and nothing moves.
+        for id in first..p.items.len() { if (p.tab == 0 || tab_of(p.items[id].kind) == p.tab) && p.shows(id) { p.rows.push(id) } }
+    }
+    p.find_most()
+    p.leaving && p.busy == 0
+}
+
+priv fn Picker.take_size(mut p: Picker, s: SizeNow) {
+    if s.id >= p.items.len() || p.states[s.id] is .Gone | .Cleaning { return }
+    let known = p.items[s.id].known
+    // The size of the last run is a better guess than half of the new one.
+    if !s.done && known is .Before | .Fully { return }
+    let next: Known = if s.done { .Fully } else if s.bytes > 0 { .Partly } else { known }
+    if p.items[s.id].bytes == s.bytes && p.items[s.id].newest_ns == s.newest_ns && next == known { return }
+    p.count_out(s.id)
+    p.items[s.id].bytes = s.bytes
+    p.items[s.id].newest_ns = s.newest_ns
+    p.items[s.id].known = next
+    p.count_in(s.id)
+    p.stale = true
+}
+
+priv fn Picker.take_result(mut p: Picker, id: u64, outcome: Outcome) {
+    p.busy = p.busy.saturating_sub(1)
+    let gone = false
+    match outcome {
+        .Cleaned => {
+            p.set_state(id, .Gone)
+            p.lit.push((id, p.clock))
+            p.cleaned += 1
+            p.freed += p.items[id].bytes
+            gone = true
+        }
+        .Skipped => p.set_state(id, .Idle),
+        .Failed { why } => p.set_state(id, .Failed { why: why.clone() }),
+    }
+    for i in p.parts(id) {
+        if gone { p.mark(i, false); p.set_state(i, .Gone) } else if p.states[i] is .Cleaning { p.set_state(i, .Idle) }
+    }
+    if gone && p.items[id].inside is .Some(t) {
+        p.count_out(t)
+        p.items[t].bytes = p.items[t].bytes.saturating_sub(p.items[id].bytes)
+        p.count_in(t)
+    }
+}
+
+/// Puts the rows in order, and keeps the cursor on its item once the user has moved it.
+priv fn Picker.resort(mut p: Picker) {
+    let before = p.rows.clone()
+    let here: Option<u64> = if p.touched is .Some(_) && p.table.selected < p.rows.len() { .Some(p.rows[p.table.selected]) } else { .None }
+    p.fill_rows()
+    p.stale = false
+    p.sorted = p.clock
+    if before != p.rows { p.taps_from = p.clock + TAP_NS }
+    if here is .Some(id) && p.rows.find_index({ r => r == id }) is .Some(at) { p.table.select(at, p.rows.len(), p.page) }
+}
+
+priv fn Picker.fill_rows(mut p: Picker) {
+    p.rows = [i for i in 0..p.items.len() if (p.tab == 0 || tab_of(p.items[i].kind) == p.tab) && p.shows(i)]
+    // What has no date goes to the end of the oldest first.
+    let keys: Vec<i64> = if p.oldest_first { [if item.newest_ns > 0 { item.newest_ns } else { std.i64.MAX } for item in p.items] }
+        else { [-(item.bytes.to_i64()) for item in p.items] }
+    let first = p.in_batch.clone()
+    p.rows.sort_by { a, b => std.Ord.cmp((!first[a], keys[a], a), (!first[b], keys[b], b)) }
+    p.find_most()
+}
+
+priv fn Picker.find_most(mut p: Picker) {
+    let most: u64 = 1
+    for id in p.rows { most = std.num.max(most, p.items[id].bytes) }
+    p.most = most
+}
+
+/// Forgets the last batch, whose rows leave the list.
+priv fn Picker.clear_batch(mut p: Picker) {
+    let old = std.mem.take(mut p.batch)
+    for id in old { p.in_batch[id] = false }
+}
+
+/// Shows the current tab from the top.
+pub fn Picker.refresh(mut p: Picker) {
+    if p.busy == 0 { p.clear_batch() }
+    p.fill_rows()
+    p.table = tui.kit.TableState.new()
+}
+
+/// Whether the worktree that `id` is part of is marked, so that it goes along.
+priv fn Picker.goes_along(p: Picker, id: u64) -> bool { if p.items[id].inside is .Some(t) { p.marked[t] } else { false } }
+
+/// How many items are marked, and their size. Marks in other tabs count too.
+pub fn Picker.total(p: Picker) -> (u64, u64) { (p.chosen.count, p.chosen.bytes) }
+
+/// The number and size of the items in `tab`.
+pub fn Picker.tab_total(p: Picker, tab: u64) -> (u64, u64) { (p.tabs[tab].count, p.tabs[tab].bytes) }
+
+/// The marked items that cannot be made again.
+pub fn Picker.careful_labels(p: Picker) -> Vec<str> {
+    [p.items[i].label.clone() for i in 0..p.items.len() if p.marked[i] && p.items[i].careful]
+}
+
+priv fn Picker.toggle(mut p: Picker, id: u64) {
+    if id >= p.items.len() || p.states[id] is .Gone | .Cleaning { return }
+    if p.states[id] is .Failed { .. } { p.set_state(id, .Idle) }
+    p.mark(id, !p.marked[id])
+}
+
+/// Marks everything in this tab that can be made again, or clears the tab when that is marked already.
+priv fn Picker.toggle_all(mut p: Picker) {
+    let rows = [id for id in p.rows if p.states[id] is .Idle]
+    let all = true
+    for id in rows { if !p.marked[id] && !p.items[id].careful { all = false } }
+    for id in rows { if all { p.mark(id, false) } else if !p.items[id].careful { p.mark(id, true) } }
+}
+
+/// Queues the marked items, and shows them on top. What is inside a marked worktree goes along with that.
+priv fn Picker.begin(mut p: Picker) {
+    p.asking = false
+    if p.busy == 0 { p.clear_batch() }
+    for i in 0..p.items.len() {
+        if !p.marked[i] || !(p.states[i] is .Idle) { continue }
+        if !p.goes_along(i) { p.queue.push(i); p.batch.push(i); p.in_batch[i] = true; p.busy += 1 }
+        p.set_state(i, .Cleaning)
+    }
+    for i in 0..p.items.len() { p.mark(i, false) }
+    p.refresh()
+    p.taps_from = p.clock + TAP_NS
+}
+
+/// Scrolls the list itself, as a wheel or a swipe does. The cursor only comes along to stay on screen.
+priv fn Picker.scroll(mut p: Picker, by: u64, down: bool) {
+    let n = p.rows.len()
+    if n == 0 { return }
+    let last = n.saturating_sub(p.page)
+    p.table.offset = if down { std.num.min(p.table.offset + by, last) } else { p.table.offset.saturating_sub(by) }
+    p.table.selected = std.num.clamp(p.table.selected, p.table.offset, std.num.min(p.table.offset + p.page, n) - 1)
+}
+
+pub fn Picker.update(mut p: Picker, msg: Msg) -> tui.Action {
+    match msg {
+        .Tick => return .Redraw,
+        .Toggle { id } => {
+            if p.asking || p.clock < p.taps_from { return .None }
+            p.touched = .Some(p.clock)
+            if p.rows.find_index({ r => r == id }) is .Some(at) { p.table.select(at, p.rows.len(), p.page) }
+            p.toggle(id)
+        }
+        .Press { code } => return p.press(code),
+        .Accept => p.begin(),
+        .Cancel => p.asking = false,
+    }
+    .Redraw
+}
+
+pub fn Picker.on_event(mut p: Picker, ev: terminal.Event) -> tui.Action {
+    if ev is .Background { light, .. } {
+        p.look = if light { .Paper } else { .Night }
+        return .Redraw
+    }
+    let terminal.Event.Key { code, mods, kind, .. } = ev else {
+        let .Mouse { kind, .. } = ev else { return .None }
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        if !down && kind != terminal.MOUSE_SCROLL_UP || p.asking { return .None }
+        p.touched = .Some(p.clock)
+        p.scroll(p.wheel, down)
+        return .Redraw
+    }
+    if kind == terminal.KEY_RELEASE || mods & terminal.MOD_CTRL != 0 { return .None }
+    p.press(code)
+}
+
+/// What a key does, pressed or tapped in the tabs or the hints.
+priv fn Picker.press(mut p: Picker, code: u32) -> tui.Action {
+    if p.asking {
+        if code == 'y' { p.begin(); return .Redraw }
+        if code == 'n' || code == 'q' || code == terminal.KEY_ESCAPE { p.asking = false; return .Redraw }
+        return .None
+    }
+    p.touched = .Some(p.clock)
+    let n = p.rows.len()
+    let step: i64 = if code == terminal.KEY_UP || code == 'k' { -1 }
+        else if code == terminal.KEY_DOWN || code == 'j' { 1 }
+        else if code == terminal.KEY_PAGE_UP { -p.page.to_i64() }
+        else if code == terminal.KEY_PAGE_DOWN { p.page.to_i64() }
+        else if code == terminal.KEY_HOME || code == 'g' { -n.to_i64() }
+        else if code == terminal.KEY_END || code == 'G' { n.to_i64() }
+        else { 0 }
+    if step != 0 {
+        let _ = p.table.move_by(step, n, p.page)
+        return .Redraw
+    }
+    if code == 'q' || code == terminal.KEY_ESCAPE {
+        if p.busy == 0 { return .Quit }
+        p.leaving = true
+    } else if code == ' ' || code == 'x' {
+        if p.table.selected < n { p.toggle(p.rows[p.table.selected]) }
+        let _ = p.table.move_by(1, n, p.page)
+    } else if code == 'a' { p.toggle_all() }
+    else if code == 's' { p.oldest_first = !p.oldest_first; p.refresh() }
+    else if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT { p.tab = (p.tab + 1) % TAB_COUNT; p.refresh() }
+    else if code == terminal.KEY_LEFT { p.tab = (p.tab + TAB_COUNT - 1) % TAB_COUNT; p.refresh() }
+    else if code >= '1' && code < '1' + TAB_COUNT.to_u32() { p.tab = (code - '1').to_u64(); p.refresh() }
+    else if code == terminal.KEY_ENTER || code == 'd' { p.asking = p.total().0 > 0 }
+    else { return .None }
+    .Redraw
+}

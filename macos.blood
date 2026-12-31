@@ -1,0 +1,80 @@
+/// What the kernel of macOS tells without starting another program.
+namespace bigstuff
+
+pub shareable extern service MacSys {
+    @target(os: "macos")
+    priv fn list_pids(kind: u32, about: u32, @ptr mut into: [i32], bytes: i32) -> i32 = "proc_listpids";
+    @target(os: "macos")
+    priv fn pid_info(pid: i32, flavor: i32, about: u64, @ptr mut into: [u8], bytes: i32) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    priv fn volume_of(@ptr path: [u8], @ptr mut into: [u8]) -> i32 = "statfs";
+}
+
+priv const PROC_ALL_PIDS: u32 = 1
+/// A process's current and root directory: twice what is known of the directory, and then its path.
+priv const PROC_PIDVNODEPATHINFO: i32 = 9
+priv const PATHS_SIZE: u64 = 2352
+priv const PATH_AT: u64 = 152
+priv const PATH_END: u64 = 1176
+
+/// The directories in which the user's programs run, or `None` when the kernel does not tell what is
+/// known to be true: where this program itself runs.
+pub fn read_running() -> Option<Vec<str>> needs { MacSys, std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let pids: Vec<i32> = []
+    let room: u64 = 4096
+    while true {
+        pids = Vec.filled<i32>(room, 0i32)
+        let bytes = MacSys.list_pids(PROC_ALL_PIDS, 0, mut pids, (room * 4).to_i32())
+        if bytes <= 0 { return .None }
+        let count = bytes.to_u64() / 4
+        // A full list may be cut off.
+        if count < room { pids.truncate(count); break }
+        if room > 1_000_000 { return .None }
+        room *= 2
+    }
+    let me = std.sys.Process.pid().to_i32()
+    let knows_me = false
+    let running: Vec<str> = []
+    let info = Vec.filled<u8>(PATHS_SIZE, 0u8)
+    for pid in pids {
+        // Programs of other users are refused, and some have just ended.
+        if pid <= 0 || MacSys.pid_info(pid, PROC_PIDVNODEPATHINFO, 0, mut info, PATHS_SIZE.to_i32()) != PATHS_SIZE.to_i32() { continue }
+        let end = std.bytes.find_byte(info, PATH_AT, PATH_END, 0)
+        if end == PATH_AT || end == PATH_END || info[PATH_AT] != '/' { continue }
+        if pid == me { knows_me = true }
+        let path = std.text.from_utf8_lossy(info.view_of()[PATH_AT..end])
+        if !running.contains(path) { running.push(path) }
+    }
+    if knows_me { .Some(running) } else { .None }
+}
+
+/// The size of `struct statfs`, and where its figures are.
+priv const STATFS_SIZE: u64 = 2168
+priv const BLOCK_AT: u64 = 0
+priv const TOTAL_AT: u64 = 8
+priv const AVAILABLE_AT: u64 = 24
+/// Where the volume is mounted, which starts with a slash.
+priv const MOUNT_AT: u64 = 88
+
+/// The size and free space of the volume of `dir`, or `None` when the kernel does not say.
+pub fn read_volume(dir: str) -> Option<Disk> needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let path = std.bytes.of_str(dir)
+    path.push(0)
+    let info = Vec.filled<u8>(STATFS_SIZE, 0u8)
+    if MacSys.volume_of(path, mut info) != 0 { return .None }
+    // On Intel this call fills in an older form of the struct.
+    if info[MOUNT_AT] != '/' { return .None }
+    let block = word_at(info, BLOCK_AT) & 0xffff_ffff
+    let total = word_at(info, TOTAL_AT)
+    let free = word_at(info, AVAILABLE_AT)
+    if block < 512 || block > 1 << 24 || total == 0 || free > total || total > 1 << 40 { return .None }
+    .Some(Disk { total: total * block, free: free * block })
+}
+
+priv fn word_at(d: [u8], at: u64) -> u64 {
+    let word: u64 = 0
+    for i in 0..8u64 { word = word | d[at + i].to_u64() << (i * 8).to_u32() }
+    word
+}

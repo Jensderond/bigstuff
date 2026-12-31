@@ -1,0 +1,350 @@
+/// Drawing: a list with a summary above it, that fits a phone and uses the room of a big terminal.
+namespace bigstuff
+
+/// Narrower than this, as on a phone, an item takes two lines: its name gets one to itself.
+priv const WIDE: u16 = 80
+/// From this size there is room for a meter per kind, in place of the tabs.
+priv const DASH_COLS: u16 = 100
+priv const DASH_ROWS: u64 = 26
+/// Lower than this, as with the keyboard of a phone open, only the list is left.
+priv const ROOMY_ROWS: u64 = 16
+/// Items from this size stand out.
+priv const HUGE: u64 = 5 * GB
+
+priv const LEGEND: str = "◇ can't be made again"
+
+/// What fits on a screen.
+@derive(Copy)
+priv struct Shape { wide: bool, dash: bool, roomy: bool, cols: u64 }
+
+pub fn Picker.draw(mut p: Picker, mut v: tui.View<Msg>) {
+    let skin = p.look.skin()
+    let rows = v.height().to_u64()
+    let wide = v.width() >= WIDE
+    let s = Shape { wide, dash: v.width() >= DASH_COLS && rows >= DASH_ROWS, roomy: rows >= ROOMY_ROWS, cols: v.width().to_u64().saturating_sub(2) }
+    // On two lines per item, two items are as far as three lines of text.
+    p.wheel = if wide { 3 } else { 2 }
+    p.aim()
+    let careful = if p.asking && p.chosen_careful > 0 { p.careful_labels() } else { [] }
+    let bottom: u64 = if p.asking && s.roomy { if careful.is_empty() { 6 } else { 7 } } else { 1 }
+    let top: u64 = if s.dash { 13 } else { (if s.roomy { 7 } else { 2 }) + (if wide { 1 } else { 0 }) }
+    p.page = std.num.max(rows.saturating_sub(top + bottom) / (if wide { 1 } else { 2 }), 1)
+    p.table.clamp(p.rows.len(), p.page)
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1), background: skin.ground }) { mut v =>
+        p.draw_header(mut v, skin)
+        if s.dash {
+            blank(mut v)
+            v.row(tui.Box { width: .Fill, height: .Fixed(7), gap: 2 }) { mut v =>
+                v.col(tui.Box { width: .Fixed(38), height: .Fixed(7) }) { mut v => p.draw_summary(mut v, skin, true) }
+                v.col(tui.Box { width: .Fill, height: .Fixed(7) }) { mut v => p.draw_meters(mut v, skin, s.cols.saturating_sub(40)) }
+            }
+            blank(mut v)
+            p.draw_disk(mut v, skin, s.cols)
+            blank(mut v)
+        } else {
+            if s.roomy {
+                p.draw_summary(mut v, skin, false)
+                p.draw_disk(mut v, skin, s.cols)
+                blank(mut v)
+            }
+            p.draw_tabs(mut v, skin, s)
+        }
+        if wide { p.draw_titles(mut v, skin, s) }
+        v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v => p.draw_list(mut v, skin, s) }
+        if p.asking { p.draw_question(mut v, skin, s, careful) } else { p.draw_hints(mut v, skin, s) }
+    }
+}
+
+/// Sends everything that moves to where it has to be, and notes whether that takes another frame.
+priv fn Picker.aim(mut p: Picker) {
+    let now = p.clock
+    let (_, all) = p.tab_total(0)
+    p.figure.aim(p.figure_bytes(), now)
+    let used = p.disk.total.saturating_sub(p.disk.free)
+    let going = std.num.min(p.chosen.bytes, used)
+    // The first look at the disk is no change.
+    if p.disk.total > 0 { p.used.aim(used - going, now); p.going.aim(going, now) }
+    p.progress.aim(if p.busy > 0 { p.batch.len().saturating_sub(p.busy) * 1000 / std.num.max(p.batch.len(), 1) } else { 0 }, now)
+    p.moving = p.figure.is_moving(now) || p.used.is_moving(now) || p.going.is_moving(now) || p.progress.is_moving(now)
+    for t in 0..TAB_COUNT {
+        let (_, bytes) = p.tab_total(t)
+        p.meters[t].aim(bytes / (all / 1000 + 1), now)
+        if p.meters[t].is_moving(now) { p.moving = true }
+    }
+    p.lit.retain { row => now.saturating_sub(row.1) < SETTLE_NS }
+    if !p.lit.is_empty() { p.moving = true }
+}
+
+/// The number that matters most: what is chosen, else what was freed, else what this tab holds.
+priv fn Picker.figure_bytes(p: Picker) -> u64 {
+    if p.chosen.count > 0 { p.chosen.bytes } else if p.busy > 0 || p.cleaned > 0 { p.freed } else { p.tabs[p.tab].bytes }
+}
+
+priv fn Picker.draw_header(p: Picker, mut v: tui.View<Msg>, skin: Skin) {
+    let status = if p.leaving { "finishing…" }
+        else if p.busy > 0 { "cleaning, ${p.busy} to go" }
+        else if p.phase is .Searching { "searching…" }
+        else if p.phase is .Measuring { "measuring…" }
+        else { "bigstuff" }
+    v.row(ONE_LINE) { mut v =>
+        v.text_untrusted(p.title, .{ width: .Fill, cut: .Middle, bold: true, foreground: skin.ink })
+        v.text(status, .{ foreground: if p.busy > 0 { skin.accent } else { skin.soft } })
+    }
+}
+
+/// The number that matters most, and two or three lines about it.
+priv fn Picker.draw_summary(p: Picker, mut v: tui.View<Msg>, skin: Skin, double: bool) {
+    let (count, _) = p.total()
+    let (found, found_bytes) = p.tab_total(p.tab)
+    let failed = p.failed
+    let shows_freed = count == 0 && (p.busy > 0 || p.cleaned > 0)
+    let what = if count > 0 { "$count selected" } else if shows_freed { "cleaned up" } else { "found" }
+    let items = "$found item${if found == 1 { "" } else { "s" }}"
+    let more = if failed > 0 { "$failed failed" } else if count > 0 || shows_freed { "of $items, ${short_size(found_bytes)}" } else { items }
+    let ink = if count > 0 || shows_freed { skin.accent } else { skin.ink }
+    let lines = big_figures(short_size(p.figure.at(p.clock)), double)
+    let more_ink = if failed > 0 { skin.accent } else { skin.soft }
+    if double {
+        for line in lines { v.text(line, .{ foreground: ink, height: .Fixed(1) }) }
+        draw_words(mut v, what, ink, more, more_ink)
+        return
+    }
+    v.row(tui.Box { width: .Fill, height: .Fixed(3), gap: 2 }) { mut v =>
+        v.col(tui.Box { height: .Fixed(3) }) { mut v => for line in lines { v.text(line, .{ foreground: ink, height: .Fixed(1) }) } }
+        v.col(tui.Box { width: .Fill, height: .Fixed(3) }) { mut v =>
+            draw_words(mut v, what, ink, more, more_ink)
+            v.text(LEGEND, .{ foreground: skin.soft, height: .Fixed(1) })
+        }
+    }
+}
+
+priv fn draw_words(mut v: tui.View<Msg>, what: str, ink: ui.tokens.PackedColor, more: str, more_ink: ui.tokens.PackedColor) {
+    v.text(what, .{ bold: true, foreground: ink, height: .Fixed(1) })
+    v.text(more, .{ foreground: more_ink, height: .Fixed(1) })
+}
+
+/// `DISK ━━━━━━━━━────  87G free`: what stays in use, then what the selection frees. While cleaning up,
+/// how far that is.
+priv fn Picker.draw_disk(p: Picker, mut v: tui.View<Msg>, skin: Skin, cols: u64) {
+    if p.busy > 0 {
+        let all = std.num.max(p.batch.len(), 1)
+        let done = all.saturating_sub(p.busy)
+        let value = "$done of $all done"
+        v.row(ONE_LINE) { mut v =>
+            v.text("CLEAN", .{ width: .Fixed(5), bold: true, foreground: skin.accent })
+            draw_bar(mut v, skin, cols.saturating_sub(7 + value.str_width()), [(p.progress.at(p.clock), skin.accent)])
+            v.text(value, .{ foreground: skin.ink })
+        }
+        return
+    }
+    if p.disk.total == 0 { blank(mut v); return }
+    let (_, chosen) = p.total()
+    let used = p.disk.total.saturating_sub(p.disk.free)
+    let going = std.num.min(chosen, used)
+    let value = if chosen > 0 { "${short_size(p.disk.free)} → ${short_size(p.disk.free + going)} free" } else { "${short_size(p.disk.free)} free" }
+    let unit = p.disk.total / 1000 + 1
+    v.row(ONE_LINE) { mut v =>
+        v.text("DISK", .{ width: .Fixed(4), bold: true, foreground: skin.ink })
+        draw_bar(mut v, skin, cols.saturating_sub(6 + value.str_width()), [(p.used.at(p.clock) / unit, skin.soft), (p.going.at(p.clock) / unit, skin.accent)])
+        v.text(value, .{ foreground: skin.ink })
+    }
+}
+
+/// The tabs as meters: each kind with its share of what was found.
+priv fn Picker.draw_meters(p: Picker, mut v: tui.View<Msg>, skin: Skin, cols: u64) {
+    for t in 0..TAB_COUNT {
+        let on = t == p.tab
+        let (count, bytes) = p.tab_total(t)
+        let background = if on { skin.selected } else { ui.tokens.PackedColor.default() }
+        let ink = if on { skin.selected_ink } else { skin.ink }
+        v.row_keyed("tab$t", tui.Box { width: .Fill, height: .Fixed(1), gap: 1, background }) { mut v =>
+            v.text("${t + 1}", .{ width: .Fixed(1), bold: true, foreground: if on && skin.look == .Paper { ink } else { skin.accent } })
+            v.text(TABS[t], .{ width: .Fixed(12), bold: on, foreground: ink })
+            draw_bar(mut v, skin, cols.saturating_sub(29), [(p.meters[t].at(p.clock), if on && skin.look == .Paper { ink } else { skin.accent })])
+            v.text("$count", .{ width: .Fixed(4), align: .End, foreground: if on { skin.selected_soft } else { skin.soft } })
+            v.text(short_size(bytes), .{ width: .Fixed(6), align: .End, bold: on, foreground: ink })
+        }
+        v.on_click(Msg.Press { code: '1' + t.to_u32() })
+    }
+}
+
+priv const SHORT_TABS: [str; 7] = ["All", "Deps", "Builds", "Caches", "Logs", "Trees", "Docker"]
+priv const SHORTEST_TABS: [str; 7] = ["All", "Dep", "Build", "Cache", "Log", "Tree", "Docker"]
+
+priv fn Picker.draw_tabs(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape) {
+    v.row(tui.Box { gap: if s.cols >= 46 { 2 } else { 1 }, ..ONE_LINE }) { mut v =>
+        for t in 0..TAB_COUNT {
+            let on = t == p.tab
+            let name = if s.wide { "${t + 1} ${TABS[t]}" } else if s.cols >= 46 { SHORT_TABS[t].clone() } else { SHORTEST_TABS[t].clone() }
+            v.text(name, .{ foreground: if on { skin.accent } else { skin.soft }, bold: on, underline: on })
+            v.on_click(Msg.Press { code: '1' + t.to_u32() })
+        }
+    }
+}
+
+priv const BAR: u64 = 14
+
+priv fn Picker.draw_titles(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape) {
+    let (by_size, by_age) = if p.oldest_first { (skin.soft, skin.accent) } else { (skin.accent, skin.soft) }
+    v.row(ONE_LINE) { mut v =>
+        v.text("", .{ width: .Fixed(1) })
+        v.text(if p.oldest_first { "SIZE " } else { "SIZE▾" }, .{ width: .Fixed(6), align: .End, foreground: by_size, bold: !p.oldest_first })
+        v.on_click(Msg.Press { code: if p.oldest_first { 's' } else { 0 } })
+        if s.dash { v.text("", .{ width: .Fixed(BAR.to_u16()) }) }
+        v.text(if p.oldest_first { "AGE▾" } else { "AGE " }, .{ width: .Fixed(6), align: .End, foreground: by_age, bold: p.oldest_first })
+        v.on_click(Msg.Press { code: if p.oldest_first { 0 } else { 's' } })
+        v.text("KIND", .{ width: .Fixed(6), foreground: skin.soft })
+        v.text("NAME", .{ width: .Fill, foreground: skin.soft })
+    }
+}
+
+priv fn Picker.draw_list(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape) {
+    if p.rows.is_empty() {
+        v.text(if p.phase is .Searching { "Searching…" } else { "Nothing here." }, .{ foreground: skin.soft, height: .Fixed(1) })
+    }
+    let end = std.num.min(p.table.offset + p.page, p.rows.len())
+    for row in p.table.offset..end {
+        let id = p.rows[row]
+        if s.wide { p.draw_row(mut v, skin, s, id, row == p.table.selected) }
+        else { p.draw_tall_row(mut v, skin, id, row == p.table.selected) }
+    }
+    // Only where it is not in the way of the list.
+    let note = if p.tab == 5 { p.kept.clone() } else if p.tab == 6 { p.docker.clone() } else { "" }
+    if note.len() > 0 && end == p.rows.len() {
+        blank(mut v)
+        v.text_untrusted(note, .{ width: .Fill, wrap: true, foreground: skin.soft })
+    }
+}
+
+/// The colors of a row.
+@derive(Copy)
+priv struct Pen { ink: ui.tokens.PackedColor, soft: ui.tokens.PackedColor, accent: ui.tokens.PackedColor, ground: ui.tokens.PackedColor }
+
+priv fn pen_of(skin: Skin, here: bool) -> Pen {
+    if here { Pen { ink: skin.selected_ink, soft: skin.selected_soft, accent: if skin.look == .Paper { skin.selected_ink } else { skin.accent }, ground: skin.selected } }
+    else { Pen { ink: skin.ink, soft: skin.soft, accent: skin.accent, ground: ui.tokens.PackedColor.default() } }
+}
+
+/// The colors of an item. One that was just cleaned up lights up and settles.
+priv fn Picker.pen_for(p: Picker, skin: Skin, id: u64, here: bool) -> Pen {
+    let pen = pen_of(skin, here)
+    for row in p.lit {
+        if row.0 != id { continue }
+        let ground = if here { skin.selected } else { skin.ground }
+        // A few steps are enough, and a row that keeps its color is not sent again.
+        let left = ((1.0 - eased(row.1, p.clock, SETTLE_NS)) * 5.0).to_u64()
+        return if left == 0 { pen } else { Pen { ground: ground.tint(skin.danger, (left * 32).to_u8()), ..pen } }
+    }
+    pen
+}
+
+/// A circle to fill, or a diamond for what cannot be made again.
+priv fn Picker.draw_mark(p: Picker, mut v: tui.View<Msg>, pen: Pen, id: u64) {
+    let careful = p.items[id].careful
+    let sign = match p.states[id] {
+        .Cleaning => "…",
+        .Gone => "✓",
+        .Failed { .. } => "!",
+        .Idle => if p.marked[id] { if careful { "◆" } else { "●" } } else { if careful { "◇" } else { "○" } },
+    }
+    let on = p.marked[id] || !(p.states[id] is .Idle)
+    v.text(sign, .{ width: .Fixed(1), bold: on, foreground: if on { pen.accent } else { pen.soft } })
+}
+
+priv fn Picker.draw_size(p: Picker, mut v: tui.View<Msg>, skin: Skin, pen: Pen, id: u64) {
+    let item = p.items[id]
+    let text = if item.known is .Not { "…" } else { short_size(item.bytes) }
+    let huge = item.known is .Fully && item.bytes >= HUGE
+    v.text(text, .{
+        width: .Fixed(6), align: .End, bold: item.bytes >= GB && item.known is .Fully,
+        foreground: if huge { ui.tokens.PackedColor.hex(0xffffff) } else if item.known is .Fully { pen.ink } else { pen.soft },
+        background: if huge { skin.danger } else { ui.tokens.PackedColor.default() },
+    })
+}
+
+/// What to say about an item besides its name: why it failed, or what to know about it.
+priv fn Picker.remark(p: Picker, id: u64) -> str {
+    match p.states[id] {
+        .Failed { why } => why.clone(),
+        .Cleaning => "cleaning up…",
+        .Gone => "cleaned up",
+        .Idle => p.items[id].note.clone(),
+    }
+}
+
+priv fn Picker.draw_row(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape, id: u64, here: bool) {
+    let pen = p.pen_for(skin, id, here)
+    let item = p.items[id]
+    let note = p.remark(id)
+    let loud = p.states[id] is .Failed { .. }
+    v.row_keyed("item$id", tui.Box { background: pen.ground, ..ONE_LINE }) { mut v =>
+        p.draw_mark(mut v, pen, id)
+        p.draw_size(mut v, skin, pen, id)
+        if s.dash { draw_bar(mut v, skin, BAR, [(item.bytes / (p.most / 1000 + 1), if p.marked[id] { pen.accent } else { pen.soft })]) }
+        v.text(short_age(item.newest_ns, p.now_ns), .{ width: .Fixed(6), align: .End, foreground: pen.soft })
+        v.text(item.kind.label(), .{ width: .Fixed(6), foreground: pen.soft })
+        v.text_untrusted(item.label, .{ width: .Fill, cut: .Middle, bold: here || p.marked[id], foreground: pen.ink })
+        if note.len() > 0 {
+            let room = (s.cols / 2).saturating_sub(12)
+            v.text_untrusted(ui.tokens.fit(note, room, .Right), .{ foreground: if loud { pen.accent } else { pen.soft } })
+        }
+    }
+    v.on_click(Msg.Toggle { id })
+}
+
+/// The same item on two lines, for a narrow screen: its name, then its size and age, and what to know about it.
+priv fn Picker.draw_tall_row(p: Picker, mut v: tui.View<Msg>, skin: Skin, id: u64, here: bool) {
+    let pen = p.pen_for(skin, id, here)
+    let item = p.items[id]
+    let note = p.remark(id)
+    let loud = p.states[id] is .Failed { .. }
+    v.col_keyed("item$id", tui.Box { width: .Fill, height: .Fixed(2), background: pen.ground }) { mut v =>
+        v.row(ONE_LINE) { mut v =>
+            p.draw_mark(mut v, pen, id)
+            v.text_untrusted(item.label, .{ width: .Fill, cut: .Middle, bold: true, foreground: pen.ink })
+        }
+        v.row(ONE_LINE) { mut v =>
+            v.text("", .{ width: .Fixed(1) })
+            p.draw_size(mut v, skin, pen, id)
+            v.text(short_age(item.newest_ns, p.now_ns), .{ width: .Fixed(5), foreground: pen.soft })
+            v.text_untrusted(if note.len() > 0 { note } else { item.kind.label() }, .{ width: .Fill, cut: .Right, foreground: if loud { pen.accent } else { pen.soft } })
+        }
+    }
+    v.on_click(Msg.Toggle { id })
+}
+
+priv fn Picker.draw_hints(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape) {
+    v.row(tui.Box { gap: if s.cols >= 50 { 2 } else { 1 }, ..ONE_LINE }) { mut v =>
+        // Tapping an item does the same, so this is the one to leave out when it gets tight.
+        if s.cols >= 46 { draw_hint(mut v, skin, "space", if s.wide { "select" } else { "pick" }, ' ') }
+        draw_hint(mut v, skin, "a", "all", 'a')
+        if s.wide { draw_hint(mut v, skin, "tab", "kind", terminal.KEY_TAB) }
+        draw_hint(mut v, skin, "s", if p.oldest_first { "biggest" } else { "oldest" }, 's')
+        draw_hint(mut v, skin, "enter", if s.wide { "clean up" } else { "clean" }, terminal.KEY_ENTER)
+        draw_hint(mut v, skin, "q", "quit", 'q')
+        if s.dash { v.text(LEGEND, .{ width: .Fill, align: .End, foreground: skin.soft }) }
+    }
+}
+
+/// The question before anything is deleted. The bottom line stays empty with buttons, so that a second
+/// tap on "clean" does not hit one.
+priv fn Picker.draw_question(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape, careful: Vec<str>) {
+    let (count, bytes) = p.total()
+    if !s.roomy {
+        v.row(tui.Box { gap: 2, ..ONE_LINE }) { mut v =>
+            draw_hint(mut v, skin, "n", "keep", 'n')
+            draw_hint(mut v, skin, "y", "clean up $count, ${short_size(bytes)}${if careful.is_empty() { "" } else { ", with data" }}", 'y')
+        }
+        return
+    }
+    v.text("Clean up $count item${if count == 1 { "" } else { "s" }}, ${short_size(bytes)}?", .{ width: .Fill, height: .Fixed(1), bold: true, foreground: skin.ink })
+    if !careful.is_empty() {
+        v.text_untrusted("No way back for ${std.text.join(careful, ", ")}", .{ width: .Fill, height: .Fixed(1), cut: .Right, bold: true, foreground: skin.accent })
+    }
+    v.text("Deleted for good, not moved to the Trash.", .{ width: .Fill, height: .Fixed(1), foreground: skin.soft })
+    v.row(tui.Box { width: .Fill, height: .Fixed(3), gap: 1 }) { mut v =>
+        draw_button(mut v, skin, "y: Clean up", true, .Accept)
+        draw_button(mut v, skin, "n: Cancel", false, .Cancel)
+    }
+    blank(mut v)
+}

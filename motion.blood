@@ -1,0 +1,33 @@
+/// Motion: values that move to where they have to be. Only what is still moving asks for a next frame,
+/// so a screen where nothing changes is not drawn.
+namespace bigstuff
+
+/// How long a value takes to get to its new place, and how long a row that was cleaned up stays lit.
+pub const GLIDE_NS: u64 = 200_000_000
+pub const SETTLE_NS: u64 = 400_000_000
+
+@derive(Copy)
+pub struct Glide { from: u64 = 0, to: u64 = 0, since: u64 = 0, started: bool = false }
+
+/// How far along something is that began at `since` and takes `length`, from 0 to 1: fast at first,
+/// slow at the end.
+pub fn eased(since: u64, now: u64, length: u64) -> f64 {
+    let past = now.saturating_sub(since)
+    if past >= length { return 1.0 }
+    let left = 1.0 - past.to_f64() / length.to_f64()
+    1.0 - left * left * left
+}
+
+pub fn Glide.at(g: Glide, now: u64) -> u64 {
+    let t = eased(g.since, now, GLIDE_NS)
+    if t >= 1.0 { return g.to }
+    if g.to >= g.from { g.from + ((g.to - g.from).to_f64() * t).to_u64() } else { g.from - ((g.from - g.to).to_f64() * t).to_u64() }
+}
+
+pub fn Glide.is_moving(g: Glide, now: u64) -> bool { g.from != g.to && now.saturating_sub(g.since) < GLIDE_NS }
+
+/// Sends the value to `to`, from where it is now. The first one is there right away.
+pub fn Glide.aim(mut g: Glide, to: u64, now: u64) {
+    if !g.started { g = Glide { from: to, to, since: now, started: true }; return }
+    if to != g.to { g = Glide { from: g.at(now), to, since: now, started: true } }
+}

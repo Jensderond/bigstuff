@@ -1,0 +1,511 @@
+/// The parallel walks: `search` finds the items, which is quick, and `measure` adds up their sizes. In
+/// the second, a directory's job carries the item it belongs to in its `ticket`: its position from 1.
+///
+/// Nearly all of the time goes to the kernel, which does not get faster with more workers. What helps
+/// the search is to leave directories alone: most have no subdirectories and no logs, and as long as
+/// such a quiet one has the same change time, that is still so.
+namespace bigstuff
+
+/// What cleaning up an item does, besides deleting or emptying `Item.path`.
+pub enum Target {
+    Path,
+    /// A linked worktree of the repository at `repo`.
+    Tree { repo: str },
+    /// Every name of one Docker image, or its id when it has none.
+    Image { refs: Vec<str> },
+    Volume { name: str },
+    BuildCache,
+}
+
+/// How sure an item's size is: not measured yet, from the last run, still growing, or measured.
+@derive(Copy, Eq)
+pub enum Known { Not, Before, Partly, Fully }
+
+/// Something that can be cleaned up, with the disk space it takes and its last change.
+pub struct Item {
+    pub kind: Kind,
+    pub path: std.path.OsPath,
+    pub target: Target = .Path,
+    /// As shown to the user.
+    pub label: str = "",
+    /// What to know before cleaning it up, such as `database of a removed project`.
+    pub note: str = "",
+    /// It may hold what cannot be made again, so it is only ever marked by itself.
+    pub careful: bool = false,
+    pub bytes: u64 = 0,
+    pub newest_ns: i64 = 0,
+    pub known: Known = .Not,
+    /// The worktree item it is part of: an index into the same list.
+    pub inside: Option<u64> = .None,
+}
+
+/// What a search has found and nobody has taken yet.
+pub struct Stream {
+    pub items: Vec<Item> = [],
+    /// Directories with a `.git` directory, and with a `.git` file: repositories and linked worktrees.
+    /// They are here before anything inside them is.
+    pub repos: Vec<str> = [],
+    pub linked: Vec<str> = [],
+}
+
+/// A directory without subdirectories and logs: its inode and its change time, which moves with every
+/// name that is added, removed or changed in it, and which no program can set back.
+@derive(Copy)
+pub struct Quiet { pub inode: u64, pub changed_ns: i64 }
+
+/// How a search went.
+pub struct Searched {
+    /// Directories it could not read.
+    pub unreadable: u64,
+    /// The volume of `ScanOptions.root`.
+    pub dev: u64,
+    /// The quiet directories it read, and how many it read in all.
+    pub quiet: Vec<Quiet>,
+    pub dirs: u64,
+}
+
+pub struct ScanOptions {
+    pub root: str,
+    /// Its hidden folders and `Library` are not searched: they hold installed apps, not projects.
+    pub home: str = "",
+    pub min_bytes: u64 = 0,
+    /// The quiet directories of earlier searches: change times by inode.
+    pub quiet: Map<u64, i64> = Map.new(),
+    /// Only a directory that was last changed before this counts as quiet, as a file system can give two
+    /// changes that follow each other closely the same time.
+    pub quiet_before_ns: i64 = 0,
+}
+
+/// More of them mostly wait for each other in the kernel, and measuring does so sooner.
+priv const SEARCHERS: u64 = 8
+priv const MEASURERS: u64 = 6
+priv const DIRENT_CHUNK: u64 = 32_768
+priv const BULK_CHUNK: u64 = 131_072
+
+/// A file with several names: its space only comes free when all of them are inside one item.
+@derive(Copy)
+priv struct Link { ticket: u32, ino: u64, nlink: u32, bytes: u64 }
+
+@derive(Copy)
+priv struct Tally { bytes: u64 = 0, newest_ns: i64 = 0 }
+
+/// What one worker found.
+priv struct Part { found: Stream = Stream {}, quiet: Vec<Quiet> = [], unreadable: u64 = 0, dev: u64 = 0, dirs: u64 = 0 }
+
+/// The size of one item while it is being measured.
+pub struct Cell {
+    bytes: std.sync.Atomic<u64>,
+    newest_ns: std.sync.Atomic<i64>,
+    /// Directories still to read, plus one until the item's own directory has been.
+    pending: std.sync.Atomic<u64>,
+    /// Whether it holds files with several names, which only count at the very end.
+    links: std.sync.Atomic<bool>,
+}
+
+pub fn Cell.new() -> Cell {
+    Cell {
+        bytes: std.sync.Atomic.new(0u64), newest_ns: std.sync.Atomic.new(0i64),
+        pending: std.sync.Atomic.new(1u64), links: std.sync.Atomic.new(false),
+    }
+}
+
+/// The size so far, the last change, and whether that is all of it.
+pub fn Cell.read(c: Cell) -> (u64, i64, bool) {
+    let done = c.pending.load(.Acquire) == 0 && !c.links.load(.Acquire)
+    (c.bytes.load(.Acquire), c.newest_ns.load(.Acquire), done)
+}
+
+/// Notes that there is nothing left to measure.
+priv fn Cell.finish(c: Cell) {
+    c.pending.store(0, .Release)
+    c.links.store(false, .Release)
+}
+
+priv fn Cell.add(c: Cell, t: Tally) {
+    let _ = c.bytes.fetch_add(t.bytes, .AcqRel)
+    let seen = c.newest_ns.load(.Acquire)
+    while t.newest_ns > seen {
+        let (now, swapped) = c.newest_ns.compare_exchange(seen, t.newest_ns, .AcqRel, .Acquire)
+        if swapped { break }
+        seen = now
+    }
+}
+
+/// Puts everything under `opts.root` that can be cleaned up in `stream` as soon as it is found, without
+/// the sizes of directories. Skips `.git`, never follows a symlink below the root, and stays on the
+/// root's volume.
+pub fn search(opts: ScanOptions, stream: std.sync.Mutex<Stream>, stop: std.sync.Atomic<bool>) -> Searched
+    needs { std.os.Libc, std.tasks.Tasks } {
+    let jobs: Vec<walk.DirJob> = [walk.DirJob.root(opts.root, 0, 0, true)]
+    let plan = walk.compute_fd_plan(std.num.clamp(std.os.cpu_count(), 1, SEARCHERS))
+    let sh = walk.StealShared.new(mut jobs, 0, plan.workers, 0)
+    let parts = std.tasks.run_workers<Part>(plan.workers, { _ => search_worker(sh, opts, plan.pin_budget, stream, stop) })
+    let _ = walk.StealShared.finish(move sh)
+    let all = Searched { unreadable: 0, dev: 0, quiet: [], dirs: 0 }
+    for part in move parts {
+        for q in part.quiet { all.quiet.push(q) }
+        all.unreadable += part.unreadable
+        all.dirs += part.dirs
+        all.dev = std.num.max(all.dev, part.dev)
+    }
+    all
+}
+
+priv fn search_worker(
+    sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
+    opts: ScanOptions, pin_budget: u32, stream: std.sync.Mutex<Stream>, stop: std.sync.Atomic<bool>,
+) -> Part needs { std.os.Libc } {
+    let part = Part {}
+    let worker = walk.StealWorker.new(pin_budget)
+    let buf = std.bytes.Bytes.new()
+    let children: Vec<walk.DirJob> = []
+    let last: Option<walk.ActiveDirJob> = loop (active: Option<walk.ActiveDirJob> = .None) {
+        let .Some(next) = worker.next_job(sh, move active, { => {} }) else { break .None }
+        let (job, opened) = open_job(move next, worker.pins)
+        match move opened {
+            .Err(e) => {
+                if e.code != std.os.ENOENT { part.unreadable += 1 }
+                if walk.StealWorker.finish_failed_dir(sh) { break .None }
+                continue(.None)
+            }
+            .Ok(dir) => {
+                // Asked before reading it, so that a change in the meantime shows next time.
+                let own = own_state(dir)
+                if stop.load(.Relaxed) || !same_volume(own.dev, mut job) {
+                    std.os.DirFd.close_quiet(move dir)
+                    if walk.StealWorker.finish_failed_dir(sh) { break .None }
+                    continue(.None)
+                }
+                part.dev = job.known_dev
+                part.dirs += 1
+                if search_dir(dir, job, opts, mut buf, mut children, mut part) && own.inode != 0 && own.changed_ns < opts.quiet_before_ns {
+                    part.quiet.push(Quiet { inode: own.inode, changed_ns: own.changed_ns })
+                }
+                hand_in(mut part.found, stream)
+                let (done, following) = worker.dispatch_children(sh, job.depth, move dir, mut children)
+                if done { break move following }
+                continue(move following)
+            }
+        }
+    }
+    let _ = walk.StealWorker.close(move worker, move last)
+    part
+}
+
+/// Moves what one directory gave to the stream, before its subdirectories are read.
+priv fn hand_in(mut found: Stream, stream: std.sync.Mutex<Stream>) {
+    if found.items.is_empty() && found.repos.is_empty() && found.linked.is_empty() { return }
+    let batch = std.mem.replace(mut found, Stream {})
+    stream.with { mut all =>
+        for item in batch.items { all.items.push(item.clone()) }
+        for repo in batch.repos { all.repos.push(repo.clone()) }
+        for tree in batch.linked { all.linked.push(tree.clone()) }
+    }
+}
+
+/// Adds up the sizes of the `items` at the positions in `order` in the `cells` at the same positions,
+/// more or less in that order, and returns how many directories it could not read. Leaves out the
+/// directories in `apart`, which are items of their own inside a worktree. `dev` is the volume that all
+/// but home caches and worktrees have to be on.
+pub fn measure(items: [Item], cells: [Cell], order: [u64], apart: Map<str, bool>, dev: u64, stop: std.sync.Atomic<bool>) -> u64
+    needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let jobs: Vec<walk.DirJob> = []
+    // The last one is taken first.
+    for n in 0..order.len {
+        let i = order[order.len - 1 - n]
+        let job = walk.DirJob.root(items[i].path.to_str_lossy(), if items[i].kind is .Cache | .Tree { 0 } else { dev }, 0, false)
+        job.ticket = i.to_u32() + 1
+        // Subdirectories of the first two levels would queue up behind all other items.
+        job.depth = 2
+        jobs.push(move job)
+    }
+    if jobs.is_empty() { return 0 }
+    let plan = walk.compute_fd_plan(std.num.clamp(std.os.cpu_count(), 1, MEASURERS))
+    let sh = walk.StealShared.new(mut jobs, 0, plan.workers, 0)
+    let parts = std.tasks.run_workers<(Vec<Link>, u64)>(plan.workers, { _ =>
+        measure_worker(sh, items, cells, apart, plan.pin_budget, stop)
+    })
+    let _ = walk.StealShared.finish(move sh)
+    let links: Vec<Link> = []
+    let unreadable: u64 = 0
+    for part in move parts {
+        let (some, failed) = move part
+        for link in some { links.push(link) }
+        unreadable += failed
+    }
+    add_links(mut links, cells)
+    for n in 0..order.len { cells[order[n]].finish() }
+    unreadable
+}
+
+/// Counts a file with several names when all of them are inside one item.
+priv fn add_links(mut links: Vec<Link>, cells: [Cell]) {
+    links.sort_by { a, b => std.Ord.cmp((a.ticket, a.ino), (b.ticket, b.ino)) }
+    let at: u64 = 0
+    while at < links.len() {
+        let first = links[at]
+        let end = at + 1
+        while end < links.len() && links[end].ticket == first.ticket && links[end].ino == first.ino { end += 1 }
+        if end - at >= first.nlink.to_u64() { cells[first.ticket.to_u64() - 1].add(Tally { bytes: first.bytes }) }
+        at = end
+    }
+}
+
+priv fn measure_worker(
+    sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
+    items: [Item], cells: [Cell], apart: Map<str, bool>, pin_budget: u32, stop: std.sync.Atomic<bool>,
+) -> (Vec<Link>, u64) needs { std.os.Libc, walk.DarwinBulkSys } {
+    let links: Vec<Link> = []
+    let unreadable: u64 = 0
+    let worker = walk.StealWorker.new(pin_budget)
+    let buf = std.bytes.Bytes.new()
+    let children: Vec<walk.DirJob> = []
+    let last: Option<walk.ActiveDirJob> = loop (active: Option<walk.ActiveDirJob> = .None) {
+        let .Some(next) = worker.next_job(sh, move active, { => {} }) else { break .None }
+        let (job, opened) = open_job(move next, worker.pins)
+        let i = job.ticket.to_u64() - 1
+        match move opened {
+            .Err(e) => {
+                // What is gone was cleaned up while we were still measuring.
+                if e.code != std.os.ENOENT { unreadable += 1 }
+                let _ = cells[i].pending.fetch_sub(1, .AcqRel)
+                if walk.StealWorker.finish_failed_dir(sh) { break .None }
+                continue(.None)
+            }
+            .Ok(dir) => {
+                if stop.load(.Relaxed) || !same_volume(own_state(dir).dev, mut job) {
+                    std.os.DirFd.close_quiet(move dir)
+                    let _ = cells[i].pending.fetch_sub(1, .AcqRel)
+                    if walk.StealWorker.finish_failed_dir(sh) { break .None }
+                    continue(.None)
+                }
+                let before = links.len()
+                if !size_dir(dir, job, mut buf, mut children, mut links, cells[i]) { unreadable += 1 }
+                if links.len() > before { cells[i].links.store(true, .Release) }
+                if items[i].kind is .Tree { leave_out(mut children, apart) }
+                // This one is done, and the subdirectories are to do.
+                if children.is_empty() { let _ = cells[i].pending.fetch_sub(1, .AcqRel) }
+                else { let _ = cells[i].pending.fetch_add(children.len() - 1, .AcqRel) }
+                let (done, following) = worker.dispatch_children(sh, job.depth, move dir, mut children)
+                if done { break move following }
+                continue(move following)
+            }
+        }
+    }
+    let _ = walk.StealWorker.close(move worker, move last)
+    (move links, unreadable)
+}
+
+/// Drops the subdirectories of a worktree that are items themselves.
+priv fn leave_out(mut children: Vec<walk.DirJob>, apart: Map<str, bool>) {
+    if apart.is_empty() { return }
+    children.retain { child =>
+        let whole = child.path_cstr.view_range(0, child.full_len())
+        classify(whole[child.leaf_off.to_u64()..whole.len], Markers.all()) is .None
+            || !apart.contains(std.path.OsPath.from_bytes(whole).to_str_lossy())
+    }
+}
+
+/// The volume, inode and change time of an open directory; zeros when they cannot be told.
+@derive(Copy)
+priv struct OwnState { dev: u64 = 0, inode: u64 = 0, changed_ns: i64 = 0 }
+
+priv fn own_state(dir: std.os.DirFd) -> OwnState needs { std.os.Libc } {
+    try {
+        let meta = std.sys.stat_meta(dir.borrow().fstat()?)
+        OwnState { dev: meta.dev, inode: meta.inode, changed_ns: meta.changed.ns }
+    } catch { std.os.Errno { .. } => OwnState {} }
+}
+
+/// Whether a directory on volume `dev` is on the one its job started on, which it notes for the first
+/// one. A mount, such as OrbStack's view into running containers, is not this disk.
+priv fn same_volume(dev: u64, mut job: walk.DirJob) -> bool {
+    if job.known_dev != 0 && dev != job.known_dev { return false }
+    job.known_dev = dev
+    true
+}
+
+/// Whether the subdirectory `entry` is known to be quiet and has not changed since.
+priv fn is_quiet(
+    dir: std.os.DirFd, buf: std.bytes.Bytes, entry: std.os.RawDirent, mut st: std.sys.CStat, known: Map<u64, i64>,
+) -> bool needs { std.os.Libc } {
+    // On macOS the library leaves `ino` empty, but it is at the start of the record, whose name is at 21.
+    // Should that ever change, nothing matches the inode below and all is read.
+    let inode = if entry.ino != 0 { entry.ino } else if entry.name_off >= 21 { std.bytes.load_u64_le(buf.view_of(), entry.name_off - 21) } else { 0 }
+    let .Some(changed) = known.lookup(inode) else { return false }
+    try {
+        dir.fstatat_in(buf, entry.name_off, entry.name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+        let meta = std.sys.stat_meta(st)
+        meta.kind is .Dir && meta.inode == inode && meta.changed.ns == changed
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Opens a queued directory, relative to its parent while that is still open.
+priv fn open_job(
+    move active: walk.ActiveDirJob, pins: std.os.DirPinPool,
+) -> (walk.DirJob, Result<std.os.DirFd, std.os.Errno>) needs { std.os.Libc } {
+    let walk.ActiveDirJob { job: queued, parent_dir } = move active
+    let job = move queued
+    let off = job.leaf_off.to_u64()
+    let len = job.leaf_len()
+    if move parent_dir is .Some(parent) {
+        let opened = try parent.open_dir_at_nofollow_in(job.path_cstr, off, len)
+        std.os.DirFd.close_quiet(move parent)
+        walk.detach_job_pin(mut job, pins)
+        return (move job, move opened)
+    }
+    if job.parent_pin is .Some(pin) {
+        let opened = try pins.open_dir_at_nofollow_in(pin, job.path_cstr, off, len)
+        walk.detach_job_pin(mut job, pins)
+        return (move job, move opened)
+    }
+    let path = job.path_cstr.view_range(0, job.full_len())
+    let opened = try std.os.DirFd.open_path_bytes(path, job.follow_self)
+    (move job, move opened)
+}
+
+/// Lists one directory of the search: big logs and generated directories become items, the other
+/// subdirectories are searched in turn. Only a file with a log's name is stat'ed, which is what
+/// keeps a search through millions of files cheap. Returns whether the directory is quiet: it has no
+/// subdirectories and no logs of any size, and was read completely.
+priv fn search_dir(
+    dir: std.os.DirFd, job: walk.DirJob, opts: ScanOptions,
+    mut buf: std.bytes.Bytes, mut children: Vec<walk.DirJob>, mut part: Part,
+) -> bool needs { std.os.Libc } {
+    let quiet = true
+    let here = job.path_cstr.view_range(0, job.full_len())
+    let in_home = std.bytes.eq(here, opts.home)
+    let st = std.sys.zero_stat()
+    let cursor = std.os.DirCursor.new()
+    let markers = Markers {}
+    // Judged once the whole listing has been read: the file that explains them may come later.
+    let maybe: Vec<std.bytes.Bytes> = []
+    try {
+        while cursor.next(dir, mut buf, DIRENT_CHUNK)? is .Some(entry) {
+            let name = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
+            if std.bytes.eq(name, ".git") {
+                quiet = false
+                let at = std.path.OsPath.from_bytes(here).to_str_lossy()
+                match walk.resolve_dirent_kind(dir, buf, entry, mut st) {
+                    .Dir => part.found.repos.push(move at),
+                    .File => part.found.linked.push(move at),
+                    .Symlink | .Other => {}
+                }
+                continue
+            }
+            match walk.resolve_dirent_kind(dir, buf, entry, mut st) {
+                .Dir => {
+                    quiet = false
+                    if in_home && (name[0] == '.' || std.bytes.eq(name, "Library")) { continue }
+                    if classify(name, Markers.all()) is .Some(_) {
+                        let copy = std.bytes.Bytes.with_capacity(name.len)
+                        copy.push_bytes(name)
+                        maybe.push(move copy)
+                    } else if !is_quiet(dir, buf, entry, mut st, opts.quiet) {
+                        children.push(walk.DirJob.child(job, 0, 0, name, job.known_dev, 0, false))
+                    }
+                }
+                .File => {
+                    markers.note(name)
+                    if !is_log_name(name) { continue }
+                    quiet = false
+                    // A log that was rotated away since the listing is simply not there anymore.
+                    let ok = try {
+                        dir.fstatat_in(buf, entry.name_off, entry.name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+                        true
+                    } catch { std.os.Errno { .. } => false }
+                    let meta = std.sys.stat_meta(st)
+                    if ok && meta.len > opts.min_bytes {
+                        let path = std.path.OsPath.from_bytes(here).join(name)
+                        part.found.items.push(Item { kind: .Log, path, bytes: meta.len, newest_ns: meta.modified.ns, known: .Fully })
+                    }
+                }
+                .Symlink | .Other => {}
+            }
+        }
+    } catch {
+        std.os.Errno { .. } => { part.unreadable += 1; quiet = false }
+    }
+    for name in maybe {
+        if classify(name.view_of(), markers) is .Some(kind) {
+            part.found.items.push(Item { kind, path: std.path.OsPath.from_bytes(here).join(name.view_of()) })
+        } else {
+            children.push(walk.DirJob.child(job, 0, 0, name.view_of(), job.known_dev, 0, false))
+        }
+    }
+    quiet
+}
+
+/// Adds one directory inside an item to that item's size and last change; false when it could not
+/// be read.
+priv fn size_dir(
+    dir: std.os.DirFd, job: walk.DirJob, mut buf: std.bytes.Bytes, mut children: Vec<walk.DirJob>,
+    mut links: Vec<Link>, cell: Cell,
+) -> bool needs { std.os.Libc, walk.DarwinBulkSys } {
+    let tally = Tally {}
+    let ok = try {
+        match walk.bulk_try_first_chunk(dir, .Metadata, mut buf, BULK_CHUNK)? {
+            .Count(first) => {
+                let count = first
+                while count > 0 {
+                    size_chunk(buf, count, job, mut children, mut links, mut tally)
+                    count = walk.bulk_read_dir_chunk(dir, .Metadata, mut buf, BULK_CHUNK)?
+                }
+            }
+            .Unsupported => size_by_stat(dir, job, mut buf, mut children, mut links, mut tally)?,
+        }
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    cell.add(tally)
+    ok
+}
+
+/// Adds the `count` records of one bulk listing in `buf`.
+priv fn size_chunk(
+    buf: std.bytes.Bytes, count: i32, job: walk.DirJob,
+    mut children: Vec<walk.DirJob>, mut links: Vec<Link>, mut tally: Tally,
+) {
+    let raw = buf.view_of()
+    let at: u64 = 0
+    for _ in 0..count.to_u64() {
+        match walk.bulk_decode_rec(raw, at, 0) {
+            .Truncated => return,
+            .DotSkip { rec_end } => at = rec_end,
+            .Malformed { rec_end } => at = rec_end,
+            .Entry { rec_end, noff, raw_len, objtype, mtime_ns, dsize, ino, nlink, mnt_status, .. } => {
+                at = rec_end
+                tally.newest_ns = std.num.max(tally.newest_ns, mtime_ns)
+                let is_dir = walk.darwin_objtype_kind(objtype) is .Dir
+                if is_dir && mnt_status == 0 {
+                    children.push(walk.DirJob.child(job, job.ticket, 0, raw[noff..noff + raw_len], job.known_dev, 0, false))
+                }
+                if !is_dir && nlink > 1 { links.push(Link { ticket: job.ticket, ino, nlink, bytes: dsize }) }
+                else { tally.bytes += dsize }
+            }
+        }
+    }
+}
+
+/// The same for a volume without bulk listings: one stat per entry.
+priv fn size_by_stat(
+    dir: std.os.DirFd, job: walk.DirJob, mut buf: std.bytes.Bytes,
+    mut children: Vec<walk.DirJob>, mut links: Vec<Link>, mut tally: Tally,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let st = std.sys.zero_stat()
+    let cursor = std.os.DirCursor.new()
+    while cursor.next(dir, mut buf, DIRENT_CHUNK)? is .Some(entry) {
+        dir.fstatat_in(buf, entry.name_off, entry.name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+        let meta = std.sys.stat_meta(st)
+        tally.newest_ns = std.num.max(tally.newest_ns, meta.modified.ns)
+        if meta.kind is .Dir {
+            let name = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
+            children.push(walk.DirJob.child(job, job.ticket, 0, name, job.known_dev, 0, false))
+        } else if meta.nlink > 1 {
+            links.push(Link { ticket: job.ticket, ino: meta.inode, nlink: meta.nlink.to_u32(), bytes: meta.len })
+        } else {
+            tally.bytes += meta.len
+        }
+    }
+}

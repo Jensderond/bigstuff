@@ -1,0 +1,244 @@
+/// Linked worktrees of git. One is only offered when removing it loses no work, and git itself does
+/// the removing, without `--force`.
+namespace bigstuff
+
+/// Why worktrees are not offered, and how many for each reason.
+pub struct Kept { pub reasons: Vec<str> = [], pub counts: Vec<u64> = [] }
+
+pub fn Kept.note(mut k: Kept, why: str) {
+    for i in 0..k.reasons.len() { if k.reasons[i] == why { k.counts[i] += 1; return } }
+    k.reasons.push(why.clone())
+    k.counts.push(1)
+}
+
+/// `Kept 12 worktrees: 8 not merged, 4 in use`, or nothing when there are none.
+pub fn Kept.text(k: Kept) -> str {
+    let total: u64 = 0
+    for n in k.counts { total += n }
+    if total == 0 { return "" }
+    let parts = ["${k.counts[i]} ${k.reasons[i]}" for i in 0..k.reasons.len()]
+    "Kept $total worktree${if total == 1 { "" } else { "s" }}: ${std.text.join(parts, ", ")}"
+}
+
+/// A worktree as `git worktree list` describes it.
+pub struct Listed { pub path: str, pub branch: str = "", pub locked: bool = false, pub gone: bool = false }
+
+/// Reads `git worktree list --porcelain`. The first one is the repository itself, so that is left out.
+pub fn parse_worktrees(text: str) -> Vec<Listed> {
+    let found: Vec<Listed> = []
+    for line in text.split("\n") {
+        if line.starts_with("worktree ") { found.push(Listed { path: line[9..line.len()].clone() }); continue }
+        if found.is_empty() { continue }
+        let last = found.len() - 1
+        if line.starts_with("branch refs/heads/") { found[last].branch = line[18..line.len()].clone() }
+        else if line == "locked" || line.starts_with("locked ") { found[last].locked = true }
+        else if line == "prunable" || line.starts_with("prunable ") { found[last].gone = true }
+    }
+    if !found.is_empty() { let _ = found.remove(0) ?? Listed { path: "" } }
+    found
+}
+
+/// What else is needed to judge worktrees: where programs are running, and the DDEV projects.
+pub struct Usage { pub running: Vec<str>, pub ddev: Vec<str> }
+
+/// Whether `path` is `dir` or inside it. Not case-sensitive, as macOS is not either.
+pub fn is_within(path: str, dir: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    let d = std.text.ascii_lower_str(dir)
+    p == d || p.starts_with("$d/")
+}
+
+priv const LSOF: str = "/usr/sbin/lsof"
+
+/// Where programs are running now, or `None` when that cannot be told.
+pub fn read_usage(ddev: Vec<DdevProject>) -> Option<Usage> needs { MacSys, std.sys.Process } {
+    let running = if read_running() is .Some(dirs) { dirs.clone() } else { ask_running() }
+    if running.is_empty() { return .None }
+    .Some(Usage { running, ddev: [p.root.clone() for p in ddev] })
+}
+
+/// The same from `lsof`; nothing when it does not say.
+pub fn ask_running() -> Vec<str> needs { std.sys.Process } {
+    let lsof = std.sys.Command { args: ["-w", "-d", "cwd", "-Fn"], timeout_ns: 20_000_000_000, ..std.sys.command(LSOF) }
+    let text = try { std.sys.Process.run(lsof)?.stdout } catch {
+        // It also exits with 1 when it could not look at every program.
+        std.sys.Nonzero { output } => output.stdout,
+        std.sys.IoError { .. } => return [],
+    }
+    [line[1..line.len()].clone() for line in text.split("\n") if line.starts_with("n/")]
+}
+
+/// The output of a git command in `dir` that changes nothing, or `None` when it fails.
+priv fn ask_git(dir: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let all: Vec<str> = ["LC_ALL=C", "GIT_OPTIONAL_LOCKS=0", "git", "-C", dir.clone()]
+    for a in args { all.push(a.clone()) }
+    try { .Some(std.sys.Process.run(std.sys.Command { args: all, ..std.sys.command("/usr/bin/env") })?.stdout) } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
+    }
+}
+
+/// The linked worktrees of the repository at `repo`.
+pub fn list_worktrees(repo: str) -> Vec<Listed> needs { std.sys.Fs, std.sys.Process } {
+    if read_worktrees(repo) is .Some(found) { found.clone() } else { ask_worktrees(repo) }
+}
+
+pub fn ask_worktrees(repo: str) -> Vec<Listed> needs { std.sys.Process } {
+    if ask_git(repo, ["worktree", "list", "--porcelain"]) is .Some(text) { parse_worktrees(text) } else { [] }
+}
+
+/// The same list from git's own files, or `None` when one of them says something unexpected.
+pub fn read_worktrees(repo: str) -> Option<Vec<Listed>> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("$repo/.git/worktrees")? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Some([]),
+        std.sys.IoError { .. } => return .None,
+    }
+    let found: Vec<Listed> = []
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let state = "$repo/.git/worktrees/${e.name}"
+        let file = first_line("$state/gitdir")?
+        let head = first_line("$state/HEAD")?
+        if !file.starts_with("/") || !file.ends_with("/.git") || head.contains(".invalid") { return .None }
+        let locked = try { std.sys.Fs.exists("$state/locked")? } catch { std.sys.IoError { .. } => return .None }
+        let there = try { std.sys.Fs.exists(file)? } catch { std.sys.IoError { .. } => return .None }
+        found.push(Listed {
+            path: file[0..file.len() - 5].clone(), locked, gone: !there && !locked,
+            branch: if head.starts_with("ref: refs/heads/") { head[16..head.len()].clone() } else { "" },
+        })
+    }
+    found.sort_by { a, b => std.Ord.cmp(a.path, b.path) }
+    .Some(found)
+}
+
+/// The repository that the linked worktree at `path` belongs to. A submodule belongs to none.
+pub fn repo_of(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if git_dir(path) is .Some(state) {
+        if !(std.sys.Fs.exists("$state/commondir") ?? true) { return .None }
+        if first_line("$state/commondir") is .Some(common) {
+            if common == "../.." {
+                let resolved = std.sys.Fs.resolve("$state/../..") ?? ""
+                if resolved.ends_with("/.git") { return .Some(resolved[0..resolved.len() - 5].clone()) }
+            }
+        }
+    }
+    let .Some(text) = ask_git(path, ["worktree", "list", "--porcelain"]) else { return .None }
+    let first = text.split("\n")[0].clone()
+    if first.starts_with("worktree ") { .Some(first[9..first.len()].clone()) } else { .None }
+}
+
+/// The verdict on one worktree: offer it, with what else goes with it, or keep it and why.
+pub enum Verdict { Offer { also: Vec<str> }, Keep { why: str } }
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+/// Judges a worktree. Everything that is unclear keeps it.
+pub fn judge(tree: Listed, all: [Listed], usage: Usage, now_ns: i64) -> Verdict needs { std.sys.Fs, std.sys.Process } {
+    if tree.locked { return .Keep { why: "locked" } }
+    if tree.branch == "main" || tree.branch == "master" { return .Keep { why: "on the main branch" } }
+    for dir in usage.running { if is_within(dir, tree.path) { return .Keep { why: "in use" } } }
+    for root in usage.ddev { if is_within(root, tree.path) { return .Keep { why: "with a DDEV project" } } }
+    for other in all { if other.path != tree.path && is_within(other.path, tree.path) { return .Keep { why: "with another inside" } } }
+
+    let .Some(state) = git_dir(tree.path) else { return .Keep { why: "unreadable" } }
+    for name in ["modules", "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"] {
+        if std.sys.Fs.exists("$state/$name") ?? true { return .Keep { why: if name == "modules" { "with submodules" } else { "in the middle of a merge or rebase" } } }
+    }
+    // Checking out and committing write these, so a new worktree without commits is not taken for a finished one.
+    for name in ["HEAD", "logs/HEAD"] {
+        let changed = try { std.sys.Fs.stat("$state/$name")?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        if now_ns - changed < DAY_NS { return .Keep { why: "used today" } }
+    }
+    // The quicker question first: most are not merged, and then the other does not matter.
+    let merged = ask_git(tree.path, [
+        "for-each-ref", "--count=1", "--contains=HEAD", "--format=%(refname)", "refs/tags",
+        "refs/heads/main", "refs/heads/master", "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
+    ])
+    if (merged ?? "").trim().len() == 0 { return .Keep { why: "not merged" } }
+    let .Some(status) = ask_git(tree.path, ["status", "--porcelain", "-z", "--ignored"]) else { return .Keep { why: "unreadable" } }
+    let also: Vec<str> = []
+    for entry in status.split("\0") {
+        if entry.len() == 0 { continue }
+        if !entry.starts_with("!! ") { return .Keep { why: "with changes" } }
+        let name = entry[3..entry.len()]
+        if !is_remade(name) { also.push(name.clone()) }
+    }
+    .Offer { also }
+}
+
+/// Whether an ignored file or folder in a worktree is made again by a tool. Anything else, such as
+/// `.env`, `.wrangler/` or `data/`, is worth a mention, as it goes without git saying a word.
+pub fn is_remade(ignored: str) -> bool {
+    let path = if ignored.ends_with("/") { ignored[0..ignored.len() - 1] } else { ignored }
+    for part in ["bootstrap/cache/", "storage/framework/", "storage/logs/"] { if ignored.contains(part) { return true } }
+    if ignored.contains(".ddev/.") && !ignored.contains(".ddev/.env") { return true }
+    let name = std.path.OsPath.from_str(path).file_name() ?? b""
+    if std.bytes.eq(name, ".DS_Store") || std.bytes.eq(name, ".eslintcache") || std.bytes.ends_with(name, ".tsbuildinfo") { return true }
+    classify(name, Markers.all()) is .Some(_) || is_log_name(name)
+}
+
+/// `also deletes .dev.vars, .wrangler/ and 2 more`
+pub fn also_text(also: [str]) -> str {
+    if also.len == 0 { return "" }
+    let shown = [also[i].clone() for i in 0..std.num.min(also.len, 2)]
+    "also deletes ${std.text.join(shown, ", ")}${if also.len > 2 { " and ${also.len - 2} more" } else { "" }}"
+}
+
+/// The worktrees that can go, of the repositories a search found. Those outside `root` are left out
+/// with `only_inside`.
+pub fn find_worktrees(repos: [str], linked: [str], root: str, only_inside: bool, usage: Option<Usage>, now_ns: i64) -> (Vec<Item>, Kept)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let homes: Vec<str> = [r.clone() for r in repos]
+    // A worktree can be in the searched folder while its repository is not.
+    let owners = std.tasks.par_map(linked, { path => repo_of(path) ?? "" })
+    let foreign: Vec<str> = []
+    for owner in owners {
+        if owner.len() > 0 && !homes.contains(owner) { foreign.push(owner.clone()); homes.push(owner.clone()) }
+    }
+    let kept = Kept {}
+    let items: Vec<Item> = []
+    let lists = std.tasks.par_map(homes.view_of(), { repo =>
+        if std.sys.Fs.exists("$repo/.git/worktrees") ?? false { list_worktrees(repo) } else { [] }
+    })
+    // All at once, as most of the time goes to waiting for git.
+    let wanted: Vec<(u64, Listed)> = []
+    for h in 0..homes.len() {
+        for t in lists[h] {
+            if !t.gone && (is_within(t.path, root) || !only_inside && !foreign.contains(homes[h])) { wanted.push((h, t.clone())) }
+        }
+    }
+    let verdicts = std.tasks.par_map(wanted.view_of(), { one =>
+        if usage is .Some(u) { judge(one.1, lists[one.0].view_of(), u, now_ns) } else { Verdict.Keep { why: "maybe in use" } }
+    })
+    for i in 0..wanted.len() {
+        match verdicts[i] {
+            .Keep { why } => kept.note(why),
+            .Offer { also } => items.push(Item {
+                kind: .Tree, path: std.path.OsPath.from_str(wanted[i].1.path), target: .Tree { repo: homes[wanted[i].0].clone() },
+                note: also_text(also.view_of()), careful: !also.is_empty(),
+            }),
+        }
+    }
+    (items, kept)
+}
+
+/// Removes a worktree after judging it again, since a lot can happen while a list is on screen. The
+/// branch stays.
+pub fn remove_worktree(repo: str, item: Item, home: str) -> Result<(), str>
+    needs { MacSys, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let path = item.path.to_str_lossy()
+    let all = list_worktrees(repo)
+    let .Some(usage) = read_usage(ddev_projects(home)) else { return .Err("cannot tell whether it is in use") }
+    for tree in all {
+        if tree.path != path { continue }
+        match judge(tree, all.view_of(), usage, std.sys.Clock.wall().ns) {
+            .Keep { why } => return .Err("kept: it is now $why"),
+            .Offer { also } => if also_text(also.view_of()) != item.note { return .Err("kept: its ignored files changed") },
+        }
+        let git = std.sys.Command { args: ["-C", repo.clone(), "worktree", "remove", path.clone()], ..std.sys.command("git") }
+        return try { let _ = std.sys.Process.run(git)?; .Ok(()) } catch {
+            std.sys.Nonzero { output } => .Err(output.stderr.trim().clone()),
+            std.sys.IoError { kind, path: at } => .Err("${std.sys.IoError { kind, path: at }}"),
+        }
+    }
+    .Ok(())
+}

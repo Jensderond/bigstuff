@@ -1,0 +1,174 @@
+/// Which directories can be made again, judged by their name and by the files next to them.
+namespace bigstuff
+
+@derive(Copy, Eq)
+pub enum Kind { Deps, Build, Cache, Log, Tree, Docker }
+
+pub fn Kind.label(k: Kind) -> str {
+    match k { .Deps => "deps", .Build => "build", .Cache => "cache", .Log => "log", .Tree => "tree", .Docker => "docker" }
+}
+
+/// The project files seen in one directory. They tell a generated `dist`, `vendor` or `target`
+/// from a source folder that happens to have that name.
+@derive(Copy)
+pub struct Markers {
+    pub node: bool = false,
+    pub php: bool = false,
+    pub go: bool = false,
+    pub rust: bool = false,
+    pub java: bool = false,
+    pub swift: bool = false,
+    pub pods: bool = false,
+    pub python: bool = false,
+    pub zig: bool = false,
+    pub dart: bool = false,
+}
+
+pub fn Markers.all() -> Markers {
+    Markers {
+        node: true, php: true, go: true, rust: true, java: true,
+        swift: true, pods: true, python: true, zig: true, dart: true,
+    }
+}
+
+priv fn one_of(name: [u8], names: [str]) -> bool {
+    for n in names { if std.bytes.eq(name, n) { return true } }
+    false
+}
+
+/// Notes that a file called `name` is in the directory.
+pub fn Markers.note(mut m: Markers, name: [u8]) {
+    if std.bytes.eq(name, "package.json") { m.node = true }
+    else if std.bytes.eq(name, "composer.json") { m.php = true }
+    else if std.bytes.eq(name, "go.mod") { m.go = true }
+    else if std.bytes.eq(name, "Cargo.toml") { m.rust = true }
+    else if one_of(name, ["pom.xml", "build.gradle", "build.gradle.kts"]) { m.java = true }
+    else if std.bytes.eq(name, "Package.swift") { m.swift = true }
+    else if std.bytes.eq(name, "Podfile") { m.pods = true }
+    else if one_of(name, ["pyproject.toml", "setup.py", "requirements.txt"]) { m.python = true }
+    else if std.bytes.eq(name, "build.zig") { m.zig = true }
+    else if std.bytes.eq(name, "pubspec.yaml") { m.dart = true }
+}
+
+/// What a directory called `name` next to the files in `m` holds, or `None` when it may be source.
+pub fn classify(name: [u8], m: Markers) -> Option<Kind> {
+    let deps = m.node && std.bytes.eq(name, "node_modules")
+        || (m.php || m.go) && std.bytes.eq(name, "vendor")
+        || m.pods && std.bytes.eq(name, "Pods")
+        || m.python && std.bytes.eq(name, "venv")
+        || std.bytes.eq(name, ".venv")
+    if deps { return .Some(.Deps) }
+    let build = (m.rust || m.java) && std.bytes.eq(name, "target")
+        || (m.node || m.python) && one_of(name, ["dist", "build"])
+        || m.java && std.bytes.eq(name, "build")
+        || m.node && one_of(name, ["out", ".next", ".nuxt", ".output", ".svelte-kit", ".astro"])
+        || m.swift && std.bytes.eq(name, ".build")
+        || m.zig && one_of(name, ["zig-out", "zig-cache", ".zig-cache"])
+        || m.dart && one_of(name, ["build", ".dart_tool"])
+    if build { return .Some(.Build) }
+    let cache = m.node && one_of(name, [".cache", ".turbo", ".parcel-cache", ".vite", ".angular", ".expo"])
+        || m.java && std.bytes.eq(name, ".gradle")
+        || one_of(name, ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "cpresources"])
+    if cache { .Some(.Cache) } else { .None }
+}
+
+/// Whether `name` looks like a log: `*.log`, `*_log`, `*.log.*` or `*.log[0-9]`, in any case.
+pub fn is_log_name(name: [u8]) -> bool {
+    if name.len < 4 { return false }
+    for i in 0..name.len - 3 {
+        let dot = name[i] == '.'
+        if !dot && name[i] != '_' { continue }
+        if !std.bytes.eq_ignore_ascii_case(name, i + 1, i + 4, "log") { continue }
+        let rest = name[i + 4..name.len]
+        if rest.len == 0 { return true }
+        if dot && (rest[0] == '.' || rest.len == 1 && std.text.is_ascii_digit(rest[0])) { return true }
+    }
+    false
+}
+
+/// Whether `name` is a rotated or compressed copy that nothing writes to anymore: a compressed
+/// extension, a single-digit suffix (`.1`), or a trailing date (`-2026-12-25`, `.20261225`).
+pub fn is_rotated(name: [u8]) -> bool {
+    for ext in [".gz", ".zip", ".bz2", ".xz", ".zst"] {
+        if std.bytes.ends_with(name, ext) { return true }
+    }
+    let n = name.len
+    if n < 2 || !std.text.is_ascii_digit(name[n - 1]) { return false }
+    if name[n - 2] == '.' { return true }
+    if n < 7 || !std.text.is_ascii_digit(name[n - 2]) { return false }
+    for i in 0..n - 6 {
+        if (name[i] == '-' || name[i] == '.') && name[i + 1] == '2' && name[i + 2] == '0'
+            && std.text.is_ascii_digit(name[i + 3]) && std.text.is_ascii_digit(name[i + 4]) { return true }
+    }
+    false
+}
+
+/// The nearest of `repos` that `path` is in, or `root` when there is none.
+pub fn owner_of(path: str, repos: Map<str, bool>, root: str) -> str {
+    let end = path.len()
+    while end > 0 {
+        end -= 1
+        if path.byte(end) == '/' && repos.contains(path[0..end].clone()) { return path[0..end].clone() }
+    }
+    root.clone()
+}
+
+/// For each of `paths` whether git tracks anything inside, so deleting it would delete work. Any doubt,
+/// such as a git that fails, counts as tracked; only "not a git repository" does not. Looks once per
+/// repository, of which `repos` are the known ones.
+pub fn find_tracked(paths: [str], repos: [str], root: str) -> Vec<bool> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let known: Map<str, bool> = Map.new()
+    for r in repos { known.insert(r.clone(), true) }
+    let at: Map<str, u64> = Map.new()
+    let groups: Vec<(str, Vec<u64>)> = []
+    for i in 0..paths.len {
+        let owner = owner_of(paths[i], known, root)
+        if at.lookup(owner) is .Some(g) { groups[g].1.push(i) } else {
+            at.insert(owner.clone(), groups.len())
+            groups.push((owner, [i]))
+        }
+    }
+    let answers = std.tasks.par_map(groups.view_of(), { group => tracked_in(group.0, [paths[i].clone() for i in group.1]) })
+    let tracked = [true for _ in paths]
+    for g in 0..groups.len() { for n in 0..groups[g].1.len() { tracked[groups[g].1[n]] = answers[g][n] } }
+    tracked
+}
+
+/// Reads the index of `repo`, and asks git when that does not settle it.
+priv fn tracked_in(repo: str, paths: Vec<str>) -> Vec<bool> needs { std.sys.Fs, std.sys.Process } {
+    // Seen from the repository, as git writes its answer.
+    let inner = [if p.starts_with("$repo/") { p[repo.len() + 1..p.len()].clone() } else { p.clone() } for p in paths]
+    if read_tracked(repo, inner.view_of()) is .Some(tracked) { return tracked.clone() }
+    if is_outside_git(repo) { return [false for _ in paths] }
+    ask_tracked(repo, inner.view_of())
+}
+
+/// The same from git itself. A failure counts as tracked, unless `repo` is not in a repository.
+pub fn ask_tracked(repo: str, inner: [str]) -> Vec<bool> needs { std.sys.Process } {
+    let args: Vec<str> = ["LC_ALL=C", "git", "--literal-pathspecs", "-C", repo.clone(), "ls-files", "-z", "--"]
+    for p in inner { args.push(p.clone()) }
+    let git = std.sys.Command { args, ..std.sys.command("/usr/bin/env") }
+    let listed = try { std.sys.Process.run(git)?.stdout } catch {
+        std.sys.Nonzero { output } => return [!output.stderr.contains("not a git repository") for _ in inner],
+        std.sys.IoError { .. } => return [true for _ in inner],
+    }
+    let tracked = [false for _ in inner]
+    if listed.len() == 0 { return tracked }
+    let files = listed.split("\0")
+    for i in 0..inner.len {
+        for file in files { if file == inner[i] || file.starts_with("${inner[i]}/") { tracked[i] = true; break } }
+    }
+    tracked
+}
+
+/// Whether git tracks anything in `path` at this moment, by the nearest repository above it.
+pub fn is_tracked(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let end = path.len()
+    while end > 0 {
+        end -= 1
+        if path.byte(end) != '/' { continue }
+        let dir = path[0..end].clone()
+        if std.sys.Fs.exists("$dir/.git") ?? true { return tracked_in(dir, [path.clone()])[0] }
+    }
+    false
+}

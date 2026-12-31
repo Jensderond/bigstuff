@@ -1,0 +1,160 @@
+/// What git tracks, read from its index instead of asked from a `git` process. Only a form that is
+/// understood completely gives an answer; for anything else the caller asks git itself.
+namespace bigstuff
+
+priv const HEADER: u64 = 12
+/// Times, device, inode, mode, owner and size: what comes before the hash of an entry.
+priv const BEFORE_HASH: u64 = 40
+priv const EXTENDED: u16 = 0x4000
+priv const NAME_MASK: u16 = 0x0fff
+
+/// For each of `paths`, as seen from the top of the repository, whether the index in `d` has it or
+/// something inside it. `None` when the index is split, sparse, damaged or of an unknown version.
+pub fn match_index(d: [u8], paths: [str]) -> Option<Vec<bool>> {
+    // The lengths of the names in it only add up with the right kind of hash.
+    if scan_index(d, 20, paths) is .Some(found) { return .Some(found.clone()) }
+    scan_index(d, 32, paths)
+}
+
+priv fn scan_index(d: [u8], hash: u64, paths: [str]) -> Option<Vec<bool>> {
+    if d.len < HEADER + hash || !std.bytes.eq(d[0..4], "DIRC") { return .None }
+    let version = u32_at(d, 4)
+    if version < 2 || version > 4 { return .None }
+    let end = d.len - hash
+    let found = [false for _ in paths]
+    let at = HEADER
+    let previous = std.bytes.Bytes.new()
+    for _ in 0..u32_at(d, 8) {
+        let start = at
+        at += BEFORE_HASH + hash + 2
+        if at > end { return .None }
+        let flags = d[at - 2].to_u16() << 8 | d[at - 1].to_u16()
+        if flags & EXTENDED != 0 {
+            if version == 2 { return .None }
+            at += 2
+        }
+        if version == 4 {
+            let (strip, next) = read_offset(d, at, end)?
+            if strip > previous.len() { return .None }
+            at = next
+            previous.resize(previous.len() - strip, 0)
+        }
+        let from = at
+        at = std.bytes.find_byte(d, from, std.num.max(from, end), 0)
+        if at >= end { return .None }
+        let length = at - from + previous.len()
+        if length == 0 || (if length < 0x0fff { length.to_u16() } else { NAME_MASK }) != flags & NAME_MASK { return .None }
+        if version == 4 {
+            previous.push_bytes(d[from..at])
+            at += 1
+            note_tracked(previous.view_of(), paths, mut found)
+        } else {
+            note_tracked(d[from..at], paths, mut found)
+            // Zeros up to a multiple of eight, at least one.
+            let stop = start + ((at - start) / 8 + 1) * 8
+            if stop > end { return .None }
+            while at < stop { if d[at] != 0 { return .None }; at += 1 }
+        }
+    }
+    // Extensions with a small letter change what the entries mean, such as `link` and `sdir`.
+    while at < end {
+        if at + 8 > end || d[at] < 'A' || d[at] > 'Z' { return .None }
+        at += 8 + u32_at(d, at + 4)
+    }
+    if at == end { .Some(found) } else { .None }
+}
+
+priv fn u32_at(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() << 24 | d[at + 1].to_u64() << 16 | d[at + 2].to_u64() << 8 | d[at + 3].to_u64()
+}
+
+/// A number of seven bits per byte in which every following byte also adds one, and where it ends.
+priv fn read_offset(d: [u8], from: u64, end: u64) -> Option<(u64, u64)> {
+    let at = from
+    let value: u64 = 0
+    while at < end && at < from + 5 {
+        let byte = d[at].to_u64()
+        at += 1
+        value = (value << 7) + (byte & 127)
+        if byte & 128 == 0 { return .Some((value, at)) }
+        value += 1
+    }
+    .None
+}
+
+/// Marks the paths that `name` is, or is inside of. Not case-sensitive, as macOS is not either.
+priv fn note_tracked(name: [u8], paths: [str], mut found: Vec<bool>) {
+    for i in 0..paths.len {
+        let n = paths[i].len()
+        if found[i] || name.len < n || name.len > n && name[n] != '/' { continue }
+        if std.bytes.eq_ignore_ascii_case(name, 0, n, paths[i]) { found[i] = true }
+    }
+}
+
+/// The directory in which git keeps the state of the working copy at `dir`: its `.git`, or what a
+/// `.git` file points to.
+pub fn git_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let at = "$dir/.git"
+    let kind = try { std.sys.Fs.stat(at)?.kind } catch { std.sys.IoError { .. } => return .None }
+    if kind is .Dir { return .Some(at) }
+    let text = first_line(at)?
+    if !text.starts_with("gitdir: ") { return .None }
+    .Some(from_dir(dir, text[8..text.len()].clone()))
+}
+
+/// The only line of one of git's small files.
+pub fn first_line(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let line = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    if line.len() == 0 || line.contains("\n") { .None } else { .Some(line) }
+}
+
+priv fn from_dir(dir: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$dir/$path" } }
+
+/// Whether git tracks something in each of `inner`, which are paths in the working copy at `repo`.
+/// `None` when that takes git itself to tell.
+pub fn read_tracked(repo: str, inner: [str]) -> Option<Vec<bool>> needs { std.sys.Fs } {
+    for path in inner {
+        // Git can have another spelling of the same accents.
+        for i in 0..path.len() { if path.byte(i) >= 128 { return .None } }
+        if path.starts_with("/") { return .None }
+    }
+    let state = git_dir(repo)?
+    // Without these it is no repository to git, which then looks in the folders above.
+    if !(std.sys.Fs.exists("$state/HEAD") ?? false) { return .None }
+    if !(std.sys.Fs.exists("$state/objects") ?? false) && !(std.sys.Fs.exists("$state/commondir") ?? false) { return .None }
+    // The files of a repository can be somewhere else than next to `.git`.
+    if state == "$repo/.git" && (moves_files("$state/config") || moves_files("$state/config.worktree")) { return .None }
+    let index = try { std.sys.Fs.read("$state/index")? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Some([false for _ in inner]),
+        std.sys.IoError { .. } => return .None,
+    }
+    match_index(index.view_of(), inner)
+}
+
+/// Whether a config file sets `core.worktree`, or may do so elsewhere. No file sets nothing.
+priv fn moves_files(config: str) -> bool needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(config)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        std.sys.IoError { .. } | std.Malformed { .. } => return true,
+    }
+    for line in std.text.ascii_lower_str(text).split("\n") {
+        let bare = line.trim()
+        let sets = bare.starts_with("worktree") && !bare.starts_with("worktreeconfig")
+        if sets || bare.starts_with("[include") || bare.starts_with("[core") && bare.contains("worktree") { return true }
+    }
+    false
+}
+
+/// Whether `dir` and every folder above it is outside any repository.
+pub fn is_outside_git(dir: str) -> bool needs { std.sys.Fs } {
+    let at = dir.clone()
+    loop {
+        // The second is a repository without working files.
+        for name in [".git", "HEAD"] { if std.sys.Fs.exists("$at/$name") ?? true { return false } }
+        let end = at.len()
+        while end > 0 && at.byte(end - 1) != '/' { end -= 1 }
+        if end <= 1 { return !(std.sys.Fs.exists("/.git") ?? true) }
+        at = at[0..end - 1].clone()
+    }
+}

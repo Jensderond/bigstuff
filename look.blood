@@ -1,0 +1,134 @@
+/// The colors and shared parts of the screen, after Vitals (github.com/Jensderond/vitals). There are
+/// two looks, and in each of them color has one job: `Night` is all shades of red, `Paper` is ink, with
+/// red for what does harm.
+namespace bigstuff
+
+@derive(Copy, Eq)
+pub enum Look { Paper, Night }
+
+/// The colors of a look. It paints its own background, so that it looks the same in every terminal.
+@derive(Copy)
+pub struct Skin {
+    pub look: Look
+    pub ground: ui.tokens.PackedColor
+    pub ink: ui.tokens.PackedColor
+    pub soft: ui.tokens.PackedColor
+    /// The empty part of a bar.
+    pub track: ui.tokens.PackedColor
+    pub accent: ui.tokens.PackedColor
+    pub danger: ui.tokens.PackedColor
+    pub selected: ui.tokens.PackedColor
+    pub selected_ink: ui.tokens.PackedColor
+    pub selected_soft: ui.tokens.PackedColor
+}
+
+pub fn Look.skin(look: Look) -> Skin {
+    match look {
+        .Night => Skin {
+            look, ground: ui.tokens.PackedColor.hex(0x0f0506), ink: ui.tokens.PackedColor.hex(0xf0d9d4), soft: ui.tokens.PackedColor.hex(0xad7f7c),
+            track: ui.tokens.PackedColor.hex(0x47171b), accent: ui.tokens.PackedColor.hex(0xff3b47), danger: ui.tokens.PackedColor.hex(0xc30f23),
+            selected: ui.tokens.PackedColor.hex(0x4d0e17), selected_ink: ui.tokens.PackedColor.hex(0xffffff), selected_soft: ui.tokens.PackedColor.hex(0xd6a5a2),
+        },
+        .Paper => Skin {
+            look, ground: ui.tokens.PackedColor.hex(0xfcf8f8), ink: ui.tokens.PackedColor.hex(0x1b1b1f), soft: ui.tokens.PackedColor.hex(0x6b6670),
+            track: ui.tokens.PackedColor.hex(0xecc9cb), accent: ui.tokens.PackedColor.hex(0xc8102e), danger: ui.tokens.PackedColor.hex(0xc8102e),
+            selected: ui.tokens.PackedColor.hex(0x1b1b1f), selected_ink: ui.tokens.PackedColor.hex(0xfcf8f8), selected_soft: ui.tokens.PackedColor.hex(0xb9b4bd),
+        },
+    }
+}
+
+pub const ONE_LINE: tui.Box = tui.Box { width: .Fill, height: .Fixed(1), gap: 1 }
+
+pub fn blank(mut v: tui.View<Msg>) { v.text("", .{ height: .Fixed(1) }) }
+
+/// A size in at most 5 columns: `45M`, `1.2G`, `128G`.
+pub fn short_size(bytes: u64) -> str {
+    let mb = (bytes + MB / 2) / MB
+    if mb < 1000 { return "${mb}M" }
+    let tenths = (bytes * 10 + GB / 2) / GB
+    if tenths < 1000 { "${tenths / 10}.${tenths % 10}G" } else { "${tenths / 10}G" }
+}
+
+/// How long ago in at most 5 columns: `today`, `3d`, `5w`, `4mo`, `2y`, or nothing when unknown.
+pub fn short_age(then_ns: i64, now_ns: i64) -> str {
+    if then_ns <= 0 { return "" }
+    let days = if now_ns > then_ns { (now_ns - then_ns) / DAY_NS } else { 0 }
+    if days == 0 { "today" } else if days < 14 { "${days}d" } else if days < 60 { "${days / 7}w" }
+    else if days < 730 { "${days / 30}mo" } else { "${days / 365}y" }
+}
+
+/// A bar of pieces next to each other, each with its share in permille and its color; the rest is empty.
+pub fn draw_bar(mut v: tui.View<Msg>, skin: Skin, width: u64, pieces: [(u64, ui.tokens.PackedColor)]) {
+    v.rich(tui.TextOptions { width: .Fixed(width.to_u16()), height: .Fixed(1) }) { mut v =>
+        let from: u64 = 0
+        let share: u64 = 0
+        for i in 0..pieces.len {
+            share = std.num.min(share + pieces[i].0, 1000)
+            // Something that is there shows as at least one stroke.
+            let to = std.num.min(std.num.max((share * width + 500) / 1000, if pieces[i].0 > 0 { from + 1 } else { from }), width)
+            if to > from { v.span("━".repeat(to - from), .{ foreground: pieces[i].1 }) }
+            from = std.num.max(from, to)
+        }
+        if from < width { v.span("─".repeat(width - from), .{ foreground: skin.track }) }
+    }
+}
+
+/// Figures of 3 by 5 dots.
+priv fn dots_of(char: u32) -> str {
+    let digits = [
+        "111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001",
+        "111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111",
+    ]
+    if char >= '0' && char <= '9' { digits[(char - '0').to_u64()].clone() }
+    else if char == 'G' { "111100101101111" }
+    else if char == 'M' { "101111111101101" }
+    else { "000000000000000" }
+}
+
+/// Text in big figures: 3 lines high, or 5 when `double`. A point takes less room than a figure.
+pub fn big_figures(text: str, double: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    for y in 0..(if double { 5u64 } else { 3 }) {
+        let line = ""
+        for char in text.chars() {
+            if char == '.' {
+                line.push(if double { if y == 4 { "██  " } else { "    " } } else { if y == 2 { "▀ " } else { "  " } })
+                continue
+            }
+            let dots = dots_of(char)
+            for x in 0..3u64 {
+                if double { line.push(if dots.byte(y * 3 + x) == '1' { "██" } else { "  " }) } else {
+                    let above = dots.byte(y * 6 + x) == '1'
+                    let below = y < 2 && dots.byte(y * 6 + 3 + x) == '1'
+                    line.push(if above && below { "█" } else if above { "▀" } else if below { "▄" } else { " " })
+                }
+            }
+            line.push(if double { "  " } else { " " })
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+/// A button that is easy to hit with a thumb. Only the one that does harm is filled.
+pub fn draw_button(mut v: tui.View<Msg>, skin: Skin, label: str, danger: bool, msg: Msg) {
+    if danger {
+        v.col(tui.Box { width: .Fill, height: .Fixed(3), background: skin.danger, padding: tui.Insets { top: 1 } }) { mut v =>
+            v.text(label, .{ width: .Fill, align: .Center, bold: true, foreground: ui.tokens.PackedColor.hex(0xffffff) })
+        }
+    } else {
+        v.col(tui.Box { width: .Fill, height: .Fixed(3), border: .Single, border_color: skin.soft }) { mut v =>
+            v.text(label, .{ width: .Fill, align: .Center, bold: true, foreground: skin.soft })
+        }
+    }
+    v.on_click(msg)
+}
+
+/// A key and what it does; tapping it is pressing it.
+pub fn draw_hint(mut v: tui.View<Msg>, skin: Skin, key: str, label: str, code: u32) {
+    v.rich { mut v =>
+        v.span("$key ", .{ foreground: skin.accent, bold: true })
+        v.span(label, .{ foreground: skin.soft })
+    }
+    v.on_click(Msg.Press { code })
+}

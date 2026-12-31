@@ -1,0 +1,15 @@
+/// Build: `blood build -o bigstuff` in this folder; `~/.local/bin/bigstuff` links to the result.
+Package {
+    name: "bigstuff"
+    version: "0.3.0"
+    toolchain: "0.0.28"
+    entry: "bigstuff.main"
+    // The macOS calls in macos.blood.
+    ffi: Ffi { symbols: ["proc_listpids", "proc_pidinfo", "statfs"] }
+    deps: [
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

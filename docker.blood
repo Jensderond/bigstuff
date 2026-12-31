@@ -1,0 +1,202 @@
+/// What Docker keeps, and which DDEV project it belongs to. Docker calls everything without a
+/// container reclaimable, also the database of a project that is only stopped, so this names what a
+/// volume holds and marks what cannot be made again.
+namespace bigstuff
+
+pub struct DdevProject { pub name: str, pub root: str }
+
+/// Reads DDEV's list of projects: a name at the start of a line, and its `approot` below it.
+pub fn parse_projects(yaml: str) -> Vec<DdevProject> {
+    let found: Vec<DdevProject> = []
+    for line in yaml.split("\n") {
+        if line.len() == 0 { continue }
+        if !line.starts_with(" ") && line.ends_with(":") {
+            found.push(DdevProject { name: unquote(line[0..line.len() - 1]), root: "" })
+        } else if line.trim().starts_with("approot:") && !found.is_empty() {
+            let value = line.trim()
+            found[found.len() - 1].root = unquote(value[8..value.len()].trim())
+        }
+    }
+    found.retain { p => p.root.len() > 0 }
+    found
+}
+
+priv fn unquote(text: view str) -> str {
+    let n = text.len()
+    if n >= 2 && (text.starts_with("\"") && text.ends_with("\"") || text.starts_with("'") && text.ends_with("'")) { text[1..n - 1].clone() } else { text.to_owned() }
+}
+
+pub fn ddev_projects(home: str) -> Vec<DdevProject> needs { std.sys.Fs } {
+    parse_projects(std.sys.Fs.read_text("$home/.ddev/project_list.yaml") ?? "")
+}
+
+@derive(std.Json)
+pub struct DfImage { ID: str, Repository: str, Tag: str, Containers: str, UniqueSize: str, CreatedAt: str }
+@derive(std.Json)
+pub struct DfVolume { Name: str, Labels: str, Links: str, Size: str }
+@derive(std.Json)
+pub struct DfCache { InUse: str, Shared: str, Size: str }
+/// The part of `docker system df -v --format json` that matters here.
+@derive(std.Json)
+pub struct Df { Images: Option<Vec<DfImage>>, Volumes: Option<Vec<DfVolume>>, BuildCache: Option<Vec<DfCache>> }
+
+/// A size as Docker writes it: `7.368GB`, `447.5kB`, `0B`.
+pub fn parse_size(text: str) -> u64 {
+    for (unit, scale) in [("TB", 1e12f64), ("GB", 1e9f64), ("MB", 1e6f64), ("kB", 1e3f64), ("B", 1.0f64)] {
+        if text.ends_with(unit) { return ((std.num.parse_f64(text[0..text.len() - unit.len()]) ?? 0.0) * scale).to_u64() }
+    }
+    0
+}
+
+/// The day in a date such as `2026-04-07T15:46:03+02:00`, as nanoseconds since 1970.
+pub fn day_ns(text: str) -> i64 {
+    if text.len() < 10 { return 0 }
+    try { std.time.parse_rfc3339("${text[0..10]}T12:00:00Z")?.ns } catch { std.Malformed { .. } => 0 }
+}
+
+/// What a volume that no container uses holds: the text for the user, and whether it may be lost for good.
+pub fn volume_note(name: str, labels: str, projects: [DdevProject]) -> (str, bool) {
+    if name == "ddev-global-cache" { return ("DDEV makes it again", false) }
+    if name.ends_with("npm-cache") || name.ends_with("composer-cache") { return ("package cache", false) }
+    let holds = if name.starts_with("ddev-") && (name.ends_with("-web-cache") || name.ends_with("-db-cache")) { "package cache" }
+        else if name.ends_with("-mariadb") || name.ends_with("-mysql") || name.ends_with("-postgres") { "database" }
+        else { "unknown contents" }
+    let careful = holds != "package cache"
+    let of = if project_of(name, projects) is .Some(p) { " of ${projects[p].name}" }
+        else if labels.contains("com.docker.compose.project=ddev-") || holds == "package cache" { ", DDEV project is gone" }
+        else { "" }
+    ("$holds$of", careful)
+}
+
+/// The DDEV project whose name a volume carries, which must be followed by a separator.
+pub fn project_of(name: str, projects: [DdevProject]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let longest: u64 = 0
+    for i in 0..projects.len {
+        let p = projects[i].name
+        for skip in [0u64, 5] {
+            if skip > 0 && !name.starts_with("ddev-") { continue }
+            let text: view str = name[skip..name.len()]
+            if text.len() <= p.len() || p.len() <= longest || !text.starts_with(p) { continue }
+            let next = text.byte(p.len())
+            if next == '-' || next == '_' { best = .Some(i); longest = p.len() }
+        }
+    }
+    best
+}
+
+priv fn one_of_text(text: str, all: [str]) -> bool {
+    for t in all { if t == text { return true } }
+    false
+}
+
+priv fn docker(move args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let command = std.sys.Command { args: move args, timeout_ns: 30_000_000_000, ..std.sys.command("docker") }
+    try { .Ok(std.sys.Process.run(command)?.stdout) } catch {
+        std.sys.Nonzero { output } => .Err(output.stderr.trim().clone()),
+        std.sys.IoError { kind, path } => .Err("${std.sys.IoError { kind, path }}"),
+    }
+}
+
+/// The items for one listing. `built` holds the ids of images that were not downloaded.
+pub fn docker_items(df: Df, projects: [DdevProject], built: [str]) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let at: Map<str, u64> = Map.new()
+    let used: Vec<str> = []
+    for image in df.Images ?? [] { if image.Containers != "0" { used.push(image.ID.clone()) } }
+    for image in df.Images ?? [] {
+        if used.contains(image.ID) { continue }
+        let named = image.Repository != "<none>" && image.Tag != "<none>"
+        let name = if named { "${image.Repository}:${image.Tag}" } else { image.ID.clone() }
+        if at.lookup(image.ID) is .Some(i) {
+            // One image with several names: its space comes free when all of them go.
+            if named && items[i].target is .Image { refs } {
+                let more = refs.clone()
+                more.push(name)
+                items[i].target = .Image { refs: more }
+            }
+            continue
+        }
+        let by_ddev = image.Repository.starts_with("ddev/") && image.Tag.ends_with("-built")
+        let is_built = one_of_text(image.ID, built)
+        at.insert(image.ID.clone(), items.len())
+        items.push(Item {
+            kind: .Docker, path: std.path.OsPath.from_str(""), target: .Image { refs: [name.clone()] },
+            label: if named { "image $name" } else { "image without a name" },
+            note: if by_ddev { "DDEV builds it again" } else if is_built { "built here, not downloaded" } else { "" },
+            careful: is_built && !by_ddev && named,
+            bytes: parse_size(image.UniqueSize), newest_ns: day_ns(image.CreatedAt), known: .Fully,
+        })
+    }
+    for v in df.Volumes ?? [] {
+        if v.Links != "0" { continue }
+        let (note, careful) = volume_note(v.Name, v.Labels, projects)
+        items.push(Item {
+            kind: .Docker, path: std.path.OsPath.from_str(""), target: .Volume { name: v.Name.clone() },
+            label: "volume ${v.Name}", note, careful, bytes: parse_size(v.Size), known: .Fully,
+        })
+    }
+    let cache: u64 = 0
+    for c in df.BuildCache ?? [] { if c.InUse == "false" && c.Shared == "false" { cache += parse_size(c.Size) } }
+    if cache > 0 {
+        items.push(Item {
+            kind: .Docker, path: std.path.OsPath.from_str(""), target: .BuildCache,
+            label: "build cache", note: "next builds are slower", bytes: cache, known: .Fully,
+        })
+    }
+    items
+}
+
+/// The unused images, volumes and build cache over `min_bytes`; the error says why there are none.
+pub fn find_docker(home: str, min_bytes: u64) -> Result<Vec<Item>, str> needs { std.sys.Fs, std.sys.Process } {
+    let text = match docker(["system", "df", "-v", "--format", "{{json .}}"]) {
+        .Ok(out) => out,
+        .Err(_) => return .Err("Docker is not running."),
+    }
+    let df: Df = try { std.json.decode<Df>(text)? } catch { std.json.Bad { .. } => return .Err("Docker's answer was not understood.") }
+    let projects = ddev_projects(home)
+    let ids: Vec<str> = ["image", "inspect", "--format", "{{.Id}} {{len .RepoDigests}}"]
+    let first = ids.len()
+    for image in df.Images ?? [] { if image.Containers == "0" && parse_size(image.UniqueSize) > min_bytes { ids.push(image.ID.clone()) } }
+    let built: Vec<str> = []
+    if ids.len() > first {
+        // Without an answer, every image counts as built here.
+        match docker(ids.clone()) {
+            .Ok(out) => for line in out.split("\n") { if line.ends_with(" 0") { built.push(line[0..line.len() - 2].clone()) } },
+            .Err(_) => for i in first..ids.len() { built.push(ids[i].clone()) },
+        }
+    }
+    let items = docker_items(df, projects.view_of(), built.view_of())
+    items.retain { item => item.bytes > min_bytes }
+    date_volumes(mut items, projects.view_of())
+    .Ok(items)
+}
+
+/// Gives volumes a date: when their DDEV project last started, else when they were made.
+priv fn date_volumes(mut items: Vec<Item>, projects: [DdevProject]) needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = ["volume", "inspect", "--format", "{{.Name}} {{.CreatedAt}}"]
+    for item in items { if item.target is .Volume { name } { args.push(name.clone()) } }
+    if args.len() == 4 { return }
+    let made: Map<str, i64> = Map.new()
+    if docker(args) is .Ok(out) {
+        for line in out.split("\n") { if (try line.find(" ")) is .Ok(at) { made.insert(line[0..at].clone(), day_ns(line[at + 1..line.len()])) } }
+    }
+    for i in 0..items.len() {
+        let name = if items[i].target is .Volume { name } { name.clone() } else { continue }
+        let started: i64 = if project_of(name, projects) is .Some(p) {
+            try { std.sys.Fs.stat("${projects[p].root}/.ddev/.ddev-docker-compose-full.yaml")?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        } else { 0 }
+        items[i].newest_ns = std.num.max(started, made.get(name) ?? 0)
+    }
+}
+
+/// Removes something from Docker. Never with force, so Docker refuses what came into use since.
+pub fn remove_docker(target: Target) -> Result<(), str> needs { std.sys.Process } {
+    let args: Vec<str> = match target {
+        .Image { refs } => { let all: Vec<str> = ["image", "rm"]; for r in refs { all.push(r.clone()) }; all }
+        .Volume { name } => ["volume", "rm", name.clone()],
+        .BuildCache => ["builder", "prune", "--all", "--force"],
+        .Path | .Tree { .. } => return .Err("not a Docker item"),
+    }
+    match docker(args) { .Ok(_) => .Ok(()), .Err(why) => .Err(why) }
+}

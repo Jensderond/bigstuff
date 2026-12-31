@@ -1,0 +1,438 @@
+/// The work behind the screen: finding, measuring and cleaning up. It writes on a `Board`, and the
+/// screen reads from that whenever it gets a `Msg.Tick`.
+namespace bigstuff
+
+@derive(Copy, Eq)
+pub enum Phase { Searching, Measuring, Done }
+
+@derive(Copy)
+pub struct SizeNow { pub id: u64, pub bytes: u64, pub newest_ns: i64, pub done: bool }
+
+pub enum Outcome { Cleaned, Skipped, Failed { why: str } }
+
+@derive(Copy)
+pub struct Disk { pub total: u64 = 0, pub free: u64 = 0 }
+
+/// What the background has to tell. The screen takes `fresh`, `gone`, `nested`, `sizes` and `results` away.
+pub struct Board {
+    /// New items. An item's id is its position in the order in which they were added.
+    pub fresh: Vec<Item> = [],
+    pub count: u64 = 0,
+    /// Ids of items from the last run that turned out not to be there anymore.
+    pub gone: Vec<u64> = [],
+    /// Items that turned out to be inside a worktree: their ids, each with that of the worktree.
+    pub nested: Vec<(u64, u64)> = [],
+    pub sizes: Vec<SizeNow> = [],
+    pub results: Vec<(u64, Outcome)> = [],
+    pub phase: Phase = .Searching,
+    pub disk: Disk = Disk {},
+    /// Which worktrees are not in the list, and why there is nothing from Docker.
+    pub kept: str = "",
+    pub docker: str = "",
+    pub unreadable: u64 = 0,
+}
+
+/// Adds items and returns the id of the first.
+pub fn Board.add(mut b: Board, move items: Vec<Item>) -> u64 {
+    let first = b.count
+    b.count += items.len()
+    for item in move items { b.fresh.push(move item) }
+    first
+}
+
+/// Everything new since the last time, so that the board is only locked for a moment.
+pub fn Board.take_news(mut b: Board) -> Board {
+    let news = std.mem.replace(mut b, Board {
+        count: b.count, phase: b.phase, disk: b.disk, kept: b.kept.clone(), docker: b.docker.clone(), unreadable: b.unreadable,
+    })
+    news
+}
+
+pub struct SurveyOptions { pub root: str, pub home: str, pub projects: bool, pub min_bytes: u64, pub progress: bool }
+
+/// Tells the screen to look at the board.
+pub fn poke(inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    let _ = inbox.try_send(Msg.Tick)
+    let _ = waker.wake()
+}
+
+/// The size of the volume of `dir` and its free space; zeros when nobody says.
+pub fn read_disk(dir: str) -> Disk needs { MacSys, std.sys.Process } {
+    if read_volume(dir) is .Some(disk) { return disk }
+    let df = std.sys.Command { args: ["-Pk", dir.clone()], ..std.sys.command("/bin/df") }
+    let text = try { std.sys.Process.run(df)?.stdout } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return Disk {},
+    }
+    let lines = text.trim().split("\n")
+    let fields = [f.clone() for f in lines[lines.len() - 1].split(" ") if f.len() > 0]
+    if fields.len() < 4 { return Disk {} }
+    try { Disk { total: std.text.parse_u64(fields[1])? * 1024, free: std.text.parse_u64(fields[3])? * 1024 } } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Disk {},
+    }
+}
+
+/// Finds everything and measures it, and puts it on the board along the way.
+pub fn survey(
+    opts: SurveyOptions, board: std.sync.Mutex<Board>, stop: std.sync.Atomic<bool>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
+) needs {
+    MacSys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, terminal.TermWakeSys, walk.DarwinBulkSys,
+} {
+    let disk = read_disk(opts.root)
+    board.with { mut b => b.disk = disk }
+    scope {
+        let docker = fork { if !opts.projects { survey_docker(opts, board, inbox, waker) } }
+        survey_files(opts, board, stop, inbox, waker)
+        std.tasks.Task.join_ok(move docker)
+    }
+    if opts.progress { std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? () }
+    board.with { mut b => b.phase = .Done }
+    poke(inbox, waker)
+}
+
+priv fn survey_docker(opts: SurveyOptions, board: std.sync.Mutex<Board>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    match find_docker(opts.home, opts.min_bytes) {
+        .Ok(items) => { let all = items.clone(); board.with { mut b => let _ = b.add(all.clone()) } }
+        .Err(why) => board.with { mut b => b.docker = why.clone() },
+    }
+    poke(inbox, waker)
+}
+
+/// Adds the worktrees, and notes which items are inside one of them.
+pub fn nest(mut items: Vec<Item>, move trees: Vec<Item>) {
+    let first = items.len()
+    let paths = [t.path.to_str_lossy() for t in trees]
+    for t in move trees { items.push(move t) }
+    if paths.is_empty() { return }
+    for i in 0..first {
+        let path = items[i].path.to_str_lossy()
+        for t in 0..paths.len() { if is_within(path, paths[t]) { items[i].inside = .Some(first + t) } }
+    }
+}
+
+/// How often new sizes go to the screen, and new finds.
+priv const TICK_NS: i64 = 50_000_000
+priv const FIND_NS: i64 = 20_000_000
+
+/// The items of one survey, other than worktrees, with their ids on the board.
+priv struct Files {
+    items: Vec<Item> = [],
+    /// `None` for one that is not on the board: it was too small last time, so nobody has to see it, and
+    /// git was not asked about it.
+    ids: Vec<Option<u64>> = [],
+    /// Whether this survey has seen it, and not only the one before.
+    seen: Vec<bool> = [],
+    /// Positions by path.
+    at: Map<str, u64> = Map.new(),
+}
+
+/// Adds items to the list, and puts them on the board when `shown`.
+priv fn Files.add(mut f: Files, move items: Vec<Item>, shown: bool, seen: bool, board: std.sync.Mutex<Board>) {
+    if items.is_empty() { return }
+    let first: Option<u64> = .None
+    if shown {
+        let copy = items.clone()
+        first = .Some(board.with { mut b => b.add(copy.clone()) })
+    }
+    let n: u64 = 0
+    for item in move items {
+        f.at.insert(item.path.to_str_lossy(), f.items.len())
+        f.items.push(move item)
+        f.ids.push(if first is .Some(id) { .Some(id + n) } else { .None })
+        f.seen.push(seen)
+        n += 1
+    }
+}
+
+/// Gives an item its name on the screen, and its size of the last run.
+priv fn dress(mut item: Item, opts: SurveyOptions, old: Map<str, Remembered>) {
+    let path = item.path.to_str_lossy()
+    item.label = shorten(path, opts.root, opts.home)
+    if item.known is .Not && old.lookup(path) is .Some(e) {
+        item.bytes = e.bytes
+        item.newest_ns = e.newest_ns
+        item.known = .Before
+    }
+}
+
+/// The items of the last run in the searched folder that are big enough to show and that, by the rules of
+/// the search, can still be cleaned up. This looks at a few hundred folders, where the search looks at all.
+pub fn still_there(old: Map<str, Remembered>, root: str, min_bytes: u64) -> Vec<Item>
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    old.for_each { path, e => if e.bytes > min_bytes && path.starts_with("$root/") { paths.push(path.clone()) } }
+    let kinds = std.tasks.par_map(paths.view_of(), { path => kind_now(path) })
+    let left: Vec<str> = []
+    let left_kinds: Vec<Kind> = []
+    for i in 0..paths.len() { if kinds[i] is .Some(kind) { left.push(paths[i].clone()); left_kinds.push(kind) } }
+    let repos: Vec<str> = []
+    let asked: Map<str, bool> = Map.new()
+    for path in left {
+        let end = path.len()
+        while end > root.len() {
+            end -= 1
+            if path.byte(end) != '/' { continue }
+            let dir = path[0..end].clone()
+            if asked.contains(dir) { break }
+            asked.insert(dir.clone(), true)
+            if std.sys.Fs.exists("$dir/.git") ?? true { repos.push(dir) }
+        }
+    }
+    let tracked = find_tracked(left.view_of(), repos.view_of(), root)
+    [Item { kind: left_kinds[i], path: std.path.OsPath.from_str(left[i]) } for i in 0..left.len() if !tracked[i]]
+}
+
+/// What the directory at `path` is, judged by its name and the files next to it as in a search, or `None`
+/// when it is not that anymore, or is reached through a symlink.
+priv fn kind_now(path: str) -> Option<Kind> needs { std.sys.Fs } {
+    let whole = std.path.OsPath.from_str(path)
+    let name = whole.file_name() ?? b""
+    if classify(name, Markers.all()) is .None { return .None }
+    try {
+        if !(std.sys.Fs.lstat(path)?.kind is .Dir) || std.sys.Fs.resolve(path)? != path { return .None }
+        let markers = Markers {}
+        for e in std.sys.Fs.list(std.path.OsPath.from_bytes(whole.parent() ?? b"/").to_str_lossy())? {
+            if e.kind is .File { markers.note(std.bytes.of_str(e.name).view_of()) }
+        }
+        classify(name, markers)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Takes in what the search found: notes what was known already, and puts the rest on the board, unless
+/// git tracks it.
+priv fn Files.take(
+    mut f: Files, move found: Vec<Item>, repos: [str], opts: SurveyOptions, old: Map<str, Remembered>, board: std.sync.Mutex<Board>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let fresh: Vec<Item> = []
+    let small: Vec<Item> = []
+    for item in move found {
+        if f.at.lookup(item.path.to_str_lossy()) is .Some(i) { f.seen[i] = true; continue }
+        dress(mut item, opts, old)
+        if item.known is .Before && item.bytes <= opts.min_bytes { small.push(move item) } else { fresh.push(move item) }
+    }
+    let shown = untracked(move fresh, repos, opts.root)
+    let any = !shown.is_empty()
+    f.add(move shown, true, true, board)
+    f.add(move small, false, true, board)
+    any
+}
+
+/// The items without those that git tracks. Logs are never work.
+priv fn untracked(move items: Vec<Item>, repos: [str], root: str) -> Vec<Item> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let asked = [i for i in 0..items.len() if !(items[i].kind is .Log)]
+    if asked.is_empty() { return move items }
+    let paths = [items[i].path.to_str_lossy() for i in asked]
+    let tracked = find_tracked(paths.view_of(), repos, root)
+    let drop = [false for _ in items]
+    for n in 0..asked.len() { drop[asked[n]] = tracked[n] }
+    [items[i].clone() for i in 0..items.len() if !drop[i]]
+}
+
+/// The positions of what has to be measured, the most useful first: what has no size yet, then from big
+/// to small by the last run, and the home caches after all projects.
+priv fn Files.order(f: Files, caches: u64) -> Vec<u64> {
+    let order = [i for i in 0..f.items.len() if f.seen[i] && !(f.items[i].known is .Fully)]
+    order.sort_by { a, b =>
+        std.Ord.cmp(
+            (a < caches, f.items[a].known is .Before, std.u64.MAX - f.items[a].bytes, a),
+            (b < caches, f.items[b].known is .Before, std.u64.MAX - f.items[b].bytes, b),
+        )
+    }
+    order
+}
+
+priv fn survey_files(
+    opts: SurveyOptions, board: std.sync.Mutex<Board>, stop: std.sync.Atomic<bool>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
+) needs {
+    MacSys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, terminal.TermWakeSys, walk.DarwinBulkSys,
+} {
+    let now_ns = std.sys.Clock.wall().ns
+    let old = read_sizes(opts.home)
+    let files = Files {}
+    // The home caches come first in the list, and are there without any searching.
+    let caches: Vec<Item> = if opts.projects || opts.home.len() == 0 { [] }
+        else { [Item { kind: .Cache, path: std.path.OsPath.from_str(c) } for c in home_caches(opts.home)] }
+    let cache_count = caches.len()
+    for i in 0..caches.len() { dress(mut caches[i], opts, old) }
+    files.add(move caches, true, true, board)
+    poke(inbox, waker)
+
+    let known_quiet = read_quiet(opts.home)
+    let stream = std.sync.Mutex.new(Stream {})
+    let searched_all = std.sync.Atomic.new(false)
+    let repos: Vec<str> = []
+    let linked: Vec<str> = []
+    let searched = scope {
+        let searching = fork {
+            let result = search(ScanOptions {
+                root: opts.root.clone(), home: opts.home.clone(), min_bytes: opts.min_bytes,
+                quiet: known_quiet.clone(), quiet_before_ns: now_ns - 2_000_000_000,
+            }, stream, stop)
+            searched_all.store(true, .Release)
+            result
+        }
+        let before = still_there(old, opts.root, opts.min_bytes)
+        before.retain { item => !files.at.contains(item.path.to_str_lossy()) }
+        for i in 0..before.len() { dress(mut before[i], opts, old) }
+        files.add(move before, true, false, board)
+        poke(inbox, waker)
+        while true {
+            let is_last = searched_all.load(.Acquire)
+            let batch = stream.with { mut s => std.mem.replace(mut s, Stream {}) }
+            for r in batch.repos { repos.push(r.clone()) }
+            for t in batch.linked { linked.push(t.clone()) }
+            let owners = repos.clone()
+            for t in linked { owners.push(t.clone()) }
+            if files.take(batch.items.clone(), owners.view_of(), opts, old, board) { poke(inbox, waker) }
+            if is_last { break }
+            std.tasks.sleep(std.time.Duration { ns: FIND_NS }) ?? ()
+        }
+        std.tasks.Task.join_ok(move searching)
+    }
+    let _ = std.sync.Mutex.into_inner(move stream)
+    if stop.load(.Relaxed) { return }
+    let gone: Vec<u64> = []
+    for i in 0..files.items.len() { if !files.seen[i] && files.ids[i] is .Some(id) { gone.push(id) } }
+    board.with { mut b => b.gone = gone.clone(); b.phase = .Measuring }
+    poke(inbox, waker)
+
+    let items = files.items.view_of()
+    let ids = files.ids.view_of()
+    let order = files.order(cache_count)
+    let cells = [Cell.new() for _ in items]
+    let finished = std.sync.Atomic.new(false)
+    let (trees, unreadable) = scope {
+        let measuring = fork {
+            let failed = measure(items, cells.view_of(), order.view_of(), Map.new(), searched.dev, stop)
+            finished.store(true, .Release)
+            failed
+        }
+        let judging = fork { survey_trees(files, repos.view_of(), linked.view_of(), opts, old, now_ns, board, stop, inbox, waker) }
+        let told = [(0u64, false) for _ in items]
+        while !finished.load(.Acquire) {
+            std.tasks.sleep(std.time.Duration { ns: TICK_NS }) ?? ()
+            let sum = tell_sizes(items, ids, cells.view_of(), order.view_of(), mut told, board)
+            if opts.progress { std.sys.Stdio.write_err_bytes("\r\x1b[KMeasuring… ${human(sum)} so far") ?? () }
+            poke(inbox, waker)
+        }
+        let _ = tell_sizes(items, ids, cells.view_of(), order.view_of(), mut told, board)
+        let failed = std.tasks.Task.join_ok(move measuring)
+        (std.tasks.Task.join_ok(move judging), failed)
+    }
+    if stop.load(.Relaxed) { return }
+
+    let measured: Vec<Item> = []
+    for i in 0..items.len {
+        if !files.seen[i] { continue }
+        let item = items[i].clone()
+        if !(item.known is .Fully) {
+            let (bytes, newest_ns, _) = cells[i].read()
+            item.bytes = bytes
+            item.newest_ns = newest_ns
+            item.known = .Fully
+        }
+        // The worktree's own size is without what is inside it.
+        for t in 0..trees.items.len() {
+            if is_within(item.path.to_str_lossy(), trees.items[t].path.to_str_lossy()) { trees.items[t].bytes += item.bytes; item.inside = .Some(trees.first + t) }
+        }
+        measured.push(move item)
+    }
+    // Small ones that have grown since the last run are only shown now.
+    let owners = repos.clone()
+    for t in linked { owners.push(t.clone()) }
+    let grown = untracked([item.clone() for item in measured if files.at.lookup(item.path.to_str_lossy()) is .Some(i) && ids[i] is .None && item.bytes > opts.min_bytes], owners.view_of(), opts.root)
+    board.with { mut b =>
+        let _ = b.add(grown.clone())
+        for t in 0..trees.items.len() {
+            b.sizes.push(SizeNow { id: trees.first + t, bytes: trees.items[t].bytes, newest_ns: trees.items[t].newest_ns, done: true })
+        }
+        b.unreadable = searched.unreadable + unreadable + trees.unreadable
+    }
+    poke(inbox, waker)
+    for tree in trees.items { measured.push(tree.clone()) }
+    let _ = write_sizes(opts.home, format_sizes(measured.view_of(), old, opts.root))
+    let _ = write_quiet(opts.home, format_quiet(searched.quiet.view_of(), known_quiet).view_of())
+}
+
+/// The worktrees that can go, each with its own size, which is without the items inside it.
+priv struct Trees { items: Vec<Item> = [], first: u64 = 0, unreadable: u64 = 0 }
+
+priv fn survey_trees(
+    files: Files, repos: [str], linked: [str], opts: SurveyOptions, old: Map<str, Remembered>, now_ns: i64,
+    board: std.sync.Mutex<Board>, stop: std.sync.Atomic<bool>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
+) -> Trees needs { MacSys, std.os.Libc, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys, walk.DarwinBulkSys } {
+    let usage = read_usage(ddev_projects(opts.home))
+    let (trees, kept) = find_worktrees(repos, linked, opts.root, opts.projects, usage, now_ns)
+    let kept_text = kept.text()
+    if trees.is_empty() {
+        board.with { mut b => b.kept = kept_text.clone() }
+        return Trees {}
+    }
+    for i in 0..trees.len() { dress(mut trees[i], opts, old) }
+    let all = files.items.clone()
+    let count = all.len()
+    nest(mut all, trees.clone())
+    let nested: Vec<(u64, u64)> = []
+    let apart: Map<str, bool> = Map.new()
+    for i in 0..count {
+        let .Some(t) = all[i].inside else { continue }
+        if files.seen[i] { apart.insert(all[i].path.to_str_lossy(), true) }
+        if files.ids[i] is .Some(id) { nested.push((id, t - count)) }
+    }
+    let first = board.with { mut b =>
+        b.kept = kept_text.clone()
+        let from = b.add(trees.clone())
+        for pair in nested { b.nested.push((pair.0, from + pair.1)) }
+        from
+    }
+    poke(inbox, waker)
+    let cells = [Cell.new() for _ in trees]
+    let order = [i for i in 0..trees.len()]
+    let unreadable = measure(trees.view_of(), cells.view_of(), order.view_of(), apart, 0, stop)
+    for i in 0..trees.len() {
+        let (bytes, newest_ns, _) = cells[i].read()
+        trees[i].bytes = bytes
+        trees[i].newest_ns = newest_ns
+        trees[i].known = .Fully
+    }
+    Trees { items: move trees, first, unreadable }
+}
+
+/// Puts the sizes on the board that changed since `told`, and returns the sum of all.
+pub fn tell_sizes(
+    items: [Item], ids: [Option<u64>], cells: [Cell], order: [u64], mut told: Vec<(u64, bool)>, board: std.sync.Mutex<Board>,
+) -> u64 {
+    let news: Vec<SizeNow> = []
+    let sum: u64 = 0
+    for i in order {
+        let (bytes, newest_ns, done) = cells[i].read()
+        sum += bytes
+        if told[i] == (bytes, done) { continue }
+        told[i] = (bytes, done)
+        if ids[i] is .Some(id) { news.push(SizeNow { id, bytes, newest_ns, done }) }
+    }
+    if !news.is_empty() { board.with { mut b => for s in news { b.sizes.push(s) } } }
+    sum
+}
+
+/// An item to clean up, with its id.
+pub struct Job { pub id: u64, pub item: Item }
+
+/// Cleans up what comes in through `jobs` until that closes. After `halt` it starts nothing new.
+pub fn clean_loop(
+    root: str, home: str, jobs: std.sync.Channel<Job>, board: std.sync.Mutex<Board>, halt: std.sync.Atomic<bool>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
+) needs { MacSys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let outcome: Outcome = if halt.load(.Acquire) { .Skipped } else {
+            match clean(job.item, home) { .Ok(_) => .Cleaned, .Err(why) => .Failed { why } }
+        }
+        let disk = read_disk(root)
+        let id = job.id
+        board.with { mut b =>
+            b.results.push((id, outcome.clone()))
+            if disk.total > 0 { b.disk = disk }
+        }
+        poke(inbox, waker)
+    }
+}

@@ -1,0 +1,95 @@
+/// What is remembered of the last run: the sizes, so that a list is useful right away, and the quiet
+/// directories, so that a search can leave them alone. A size is only shown until the folder has been
+/// measured again. A quiet directory is exact: any change in it changes its change time.
+namespace bigstuff
+
+@derive(Copy)
+pub struct Remembered { pub bytes: u64, pub newest_ns: i64 }
+
+priv fn sizes_file(home: str) -> str { "$home/Library/Caches/bigstuff/sizes" }
+
+/// One item per line: its size, its last change and its path. Lines that say something else are skipped.
+pub fn parse_sizes(text: str) -> Map<str, Remembered> {
+    let known: Map<str, Remembered> = Map.new()
+    for line in text.split("\n") {
+        let fields = line.split("\t")
+        if fields.len() != 3 || fields[2].len() == 0 { continue }
+        let entry: Option<Remembered> = try {
+            .Some(Remembered { bytes: std.text.parse_u64(fields[0])?, newest_ns: std.text.parse_u64(fields[1])?.to_i64() })
+        } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if entry is .Some(e) { known.insert(fields[2].clone(), e) }
+    }
+    known
+}
+
+pub fn read_sizes(home: str) -> Map<str, Remembered> needs { std.sys.Fs } {
+    if home.len() == 0 { return Map.new() }
+    parse_sizes(std.sys.Fs.read_text(sizes_file(home)) ?? "")
+}
+
+/// The file for `items`, plus what `old` knows about folders outside `root`.
+pub fn format_sizes(items: [Item], old: Map<str, Remembered>, root: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let written: Map<str, bool> = Map.new()
+    for item in items {
+        let path = item.path.to_str_lossy()
+        if item.known != .Fully || item.kind is .Log | .Docker || path.contains("\n") || path.contains("\t") { continue }
+        out.push_str("${item.bytes}\t${std.num.max(item.newest_ns, 0)}\t$path\n")
+        written.insert(move path, true)
+    }
+    old.for_each { path, e =>
+        if !written.contains(path) && !is_within(path, root) { out.push_str("${e.bytes}\t${e.newest_ns}\t$path\n") }
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns whether that worked. Remembering is a convenience, so nobody has to hear when it did not.
+pub fn write_sizes(home: str, text: str) -> bool needs { std.sys.Fs } {
+    if home.len() == 0 { return false }
+    try {
+        std.sys.Fs.make_dir_all("$home/Library/Caches/bigstuff")?
+        std.sys.Fs.write_atomic(sizes_file(home), std.bytes.of_str(text).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn quiet_file(home: str) -> str { "$home/Library/Caches/bigstuff/quiet" }
+
+/// The start of the file. It has to change with the rules for logs and generated folders.
+priv const QUIET_HEAD: u64 = 0x31_54_45_49_55_51_53_42
+/// Beyond this many, those of folders that have gone are thrown out.
+priv const QUIET_MOST: u64 = 500_000
+
+/// After the head, sixteen bytes for each: the inode and the change time.
+pub fn parse_quiet(raw: [u8]) -> Map<u64, i64> {
+    let known: Map<u64, i64> = Map.new()
+    if raw.len < 8 || raw.len % 16 != 8 || std.bytes.load_u64_le(raw, 0) != QUIET_HEAD { return known }
+    known.reserve(raw.len / 16)
+    let at: u64 = 8
+    while at < raw.len {
+        known.insert(std.bytes.load_u64_le(raw, at), std.bytes.load_u64_le(raw, at + 8).to_i64())
+        at += 16
+    }
+    known
+}
+
+pub fn format_quiet(read: [Quiet], old: Map<u64, i64>) -> std.bytes.Bytes {
+    let all = if old.len() + read.len > QUIET_MOST { Map.new<u64, i64>() } else { old.clone() }
+    for q in read { all.insert(q.inode, q.changed_ns) }
+    let out = std.bytes.Bytes.with_capacity(8 + all.len() * 16)
+    out.push_u64_le(QUIET_HEAD)
+    all.for_each { inode, changed => out.push_u64_le(inode); out.push_u64_le(changed.to_u64()) }
+    out
+}
+
+pub fn read_quiet(home: str) -> Map<u64, i64> needs { std.sys.Fs } {
+    if home.len() == 0 { return Map.new() }
+    let raw = std.sys.Fs.read_os(std.path.OsPath.from_str(quiet_file(home))) ?? []
+    parse_quiet(raw.view_of())
+}
+
+/// Returns whether that worked.
+pub fn write_quiet(home: str, raw: [u8]) -> bool needs { std.sys.Fs } {
+    if home.len() == 0 { return false }
+    try { std.sys.Fs.write_atomic(quiet_file(home), raw)?; true } catch { std.sys.IoError { .. } => false }
+}

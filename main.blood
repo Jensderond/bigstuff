@@ -1,0 +1,268 @@
+/// `bigstuff`: find what takes up disk space and can be made again, choose, and clean it up.
+namespace bigstuff
+
+const MB: u64 = 1_048_576
+const GB: u64 = 1_073_741_824
+/// Deleting is mostly waiting for the file system; more at once does not help much.
+priv const CLEANERS: u64 = 4
+
+@derive(cli.Command)
+@cli.Command(name: "bigstuff", about: "Find dependencies, builds, caches, logs, worktrees and Docker leftovers that take up space, and choose what to clean up.")
+pub struct Args {
+    @cli.Command(short: "s", value_name: "MB", default: "10", help: "only show what is larger than this")
+    size: u32,
+    @cli.Command(short: "l", help: "print the list instead of choosing from it")
+    list: bool,
+    @cli.Command(short: "p", help: "projects only: leave out Docker and the caches in your home folder")
+    projects: bool,
+    @cli.Command(positional: true, value_name: "DIR", help: "where to search (default: this folder)")
+    dir: Option<str>,
+}
+
+/// `bytes` as `1.5 MB` or `1.50 GB`.
+pub fn human(bytes: u64) -> str {
+    if bytes >= GB {
+        "${std.text.fmt_f64_fixed(bytes.to_f64() / GB.to_f64(), 2)} GB"
+    } else {
+        "${std.text.fmt_f64_fixed(bytes.to_f64() / MB.to_f64(), 1)} MB"
+    }
+}
+
+/// `path` as shown: relative to `root`, else with `~` for `home`.
+pub fn shorten(path: str, root: str, home: str) -> str {
+    if root.len() > 0 && path.starts_with("$root/") { return path[root.len() + 1..path.len()].clone() }
+    if home.len() > 0 && path.starts_with("$home/") { return "~${path[home.len()..path.len()]}" }
+    path.clone()
+}
+
+/// The caches in `home` that their tools fill again by themselves.
+pub fn home_caches(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for parent in ["$home/Library/Caches", "$home/.cache"] {
+        let entries = std.sys.Fs.list(parent) ?? []
+        for e in entries { if e.kind is .Dir { found.push("$parent/${e.name}") } }
+    }
+    for dir in [
+        ".npm/_cacache", ".npm/_npx", ".composer/cache", ".bun/install/cache", ".cargo/registry", ".cargo/git",
+        ".gradle/caches", "Library/Developer/Xcode/DerivedData",
+    ] {
+        let path = "$home/$dir"
+        let is_dir = try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        if is_dir { found.push(path) }
+    }
+    found
+}
+
+/// The list as plain text, with a total below it.
+pub fn report(p: Picker) -> str {
+    let out = std.bytes.Bytes.new()
+    let total: u64 = 0
+    for id in p.rows {
+        let item = p.items[id]
+        for field in [short_size(item.bytes), short_age(item.newest_ns, p.now_ns)] {
+            for _ in field.len()..6 { out.push_byte(' ') }
+            out.push_str(field)
+        }
+        let kind = item.kind.label()
+        out.push_str("  $kind")
+        for _ in kind.len()..8 { out.push_byte(' ') }
+        out.push_str(terminal.sanitize(item.label))
+        if item.note.len() > 0 { out.push_str("  (${terminal.sanitize(item.note)})") }
+        out.push_byte('\n')
+        if item.inside is .None { total += item.bytes }
+    }
+    out.push_str("\n${p.rows.len()} item(s), ${human(total)} in total\n")
+    for line in [p.kept.clone(), p.docker.clone()] { if line.len() > 0 { out.push_str("$line\n") } }
+    out.to_str() ?? ""
+}
+
+/// Reads away what the terminal still sends until it is quiet for 0.2 s. A tap on a button closes the
+/// picker when it starts; its end would otherwise show up as text in the shell.
+priv const DRAIN: str = "s=$$(stty -g) && stty -echo -icanon min 0 time 2 && cat >/dev/null; stty \"$$s\""
+
+priv fn drain_input() needs { std.sys.Process, std.sys.Stdio } {
+    // No `timeout_ns`: a child with one cannot read the terminal.
+    let sh = std.sys.Command { args: ["-c", "exec </dev/tty; $DRAIN"], ..std.sys.command("/bin/sh") }
+    try { let _ = std.sys.Process.run_status(sh)? } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bigstuff: ${std.sys.IoError { kind, path }}"),
+    }
+}
+
+/// The least time between two frames: 60 per second.
+priv const FRAME_NS: u64 = 16_666_667
+/// How long to wait before drawing again when the layout did not settle.
+priv const RETRY_NS: u64 = 16_000_000
+
+/// How long to wait for the terminal to tell its background, before starting in the dark look.
+priv const ANSWER_NS: u64 = 150_000_000
+
+/// Shows the list until the user quits, while the rest goes on in the background.
+///
+/// The library has a loop of its own (`tui.run`), but that one draws for every message, or at a fixed
+/// pace that never rests. This one draws at once after a key or tap, at most 60 times a second while
+/// something moves, and not at all when nothing does.
+priv fn show(mut p: Picker, board: std.sync.Mutex<Board>, jobs: std.sync.Channel<Job>, halt: std.sync.Atomic<bool>, wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>)
+    needs { std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Process, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title: "bigstuff" }
+    let rt = tui.Runtime.new<Msg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let h = tui.open_host(config)
+    let size = h.size()
+    if size.ws_col > 0 && size.ws_row > 0 {
+        rt.resize(size.ws_col, size.ws_row)
+        rt.note_host_size(size)
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64)
+    // Nothing is drawn until the terminal has answered, so that a light one does not flash dark.
+    let next_frame = h.now() + ANSWER_NS
+    let has_answer = false
+    let quit = false
+    while !quit && h.is_tty() {
+        let now = h.now()
+        p.clock = now
+        let has_news = false
+        while inbox.try_recv() is .Ok(_) { has_news = true }
+        if has_news {
+            let news = board.with { mut b => b.take_news() }
+            if p.take(mut news) { break }
+            rt.mark_dirty()
+        }
+        if p.moving { rt.mark_dirty() }
+        if rt.is_dirty() && now >= next_frame {
+            let _ = rt.render(now) { mut v => p.draw(mut v) }
+            if !rt.flush(mut h) { break }
+            next_frame = now + (if rt.is_dirty() { RETRY_NS } else { FRAME_NS })
+        }
+        // Without anything to draw, this waits for a key or for news.
+        let until: u64 = if rt.is_dirty() || p.moving { next_frame } else { 0 }
+        if rt.poll_host(mut h, wake, rt.keys.wait_deadline(until), mut scratch) < 0 { break }
+        p.clock = h.now()
+        events.clear()
+        rt.step_bytes(b"", p.clock, mut events)
+        for i in 0..events.len() {
+            // Every terminal gives this last answer, also one that skipped the background.
+            if !has_answer && events[i] is .Background { .. } | .DeviceAttrs | .Key { .. } { has_answer = true; next_frame = 0 }
+            // A tap counts for what is on screen, which is the last frame.
+            let routed = rt.route_event(events[i])
+            let action = match routed {
+                .Some(at) => match rt.msg_at(at) { .Some(msg) => p.update(msg), .None => tui.Action.None },
+                .None => p.on_event(events[i]),
+            }
+            match after(mut p, action, jobs, halt) {
+                .Quit => { quit = true; break }
+                .Redraw => rt.mark_dirty(),
+                .None => if routed is .None && is_interrupt(events[i]) { quit = true; break },
+            }
+        }
+    }
+    let _ = terminal.Host.close(move h)
+    drain_input()
+}
+
+/// Whether this is Ctrl-C.
+priv fn is_interrupt(ev: terminal.Event) -> bool {
+    let .Key { code, mods, kind, .. } = ev else { return false }
+    kind != terminal.KEY_RELEASE && ((code == 'c' && mods & terminal.MOD_CTRL != 0) || code == 3)
+}
+
+/// Hands over what the user just chose to clean up.
+priv fn after(mut p: Picker, action: tui.Action, jobs: std.sync.Channel<Job>, halt: std.sync.Atomic<bool>) -> tui.Action {
+    for id in p.queue { let _ = jobs.try_send(Job { id, item: p.items[id].clone() }) }
+    p.queue.clear()
+    if p.leaving { halt.store(true, .Release) }
+    action
+}
+
+/// Says what happened, and returns the exit status.
+priv fn say_goodbye(p: Picker, before: Disk) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    for i in 0..p.items.len() {
+        if p.states[i] is .Failed { why } {
+            failed += 1
+            std.sys.Stdio.eprintln("bigstuff: could not clean up ${terminal.sanitize(p.items[i].label)}: ${terminal.sanitize(why)}")
+        }
+    }
+    if p.cleaned == 0 { if failed == 0 { std.sys.Stdio.write_out("Nothing changed.\n")? } }
+    else {
+        std.sys.Stdio.write_out("Cleaned up ${p.cleaned} item${if p.cleaned == 1 { "" } else { "s" }}, ${human(p.freed)}.\n")?
+        if p.disk.total > 0 { std.sys.Stdio.write_out("Free space: ${human(before.free)} before, ${human(p.disk.free)} now.\n")? }
+    }
+    if failed > 0 { 1 } else { 0 }
+}
+
+/// Runs the command and returns its exit status.
+pub fn run(args: Args) -> u8
+    needs {
+        MacSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+        std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, walk.DarwinBulkSys,
+    } fails { std.sys.IoError } {
+    let asked = args.dir ?? "."
+    let resolved: Option<str> = try {
+        let path = std.sys.Fs.resolve(asked)?
+        if std.sys.Fs.stat(path)?.kind is .Dir { .Some(path) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+    let .Some(root) = resolved else {
+        std.sys.Stdio.eprintln("bigstuff: no such directory: $asked")
+        return 2
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let lists = args.list || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1)
+    let opts = SurveyOptions {
+        root: root.clone(), home: home.clone(), projects: args.projects, min_bytes: args.size.to_u64() * MB,
+        progress: lists && std.sys.Stdio.is_tty(2),
+    }
+    let p = Picker.new(shorten(root, "", home), opts.min_bytes, std.sys.Clock.wall().ns)
+    let board = std.sync.Mutex.new(Board {})
+    let stop = std.sync.Atomic.new(false)
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(4)
+    defer std.sync.Channel.release(move inbox)
+    if lists {
+        survey(opts, board, stop, inbox, waker)
+        let unreadable = board.with { mut b => let _ = p.take(mut b); b.unreadable }
+        if unreadable > 0 { std.sys.Stdio.eprintln("bigstuff: skipped $unreadable unreadable folder(s)") }
+        let _ = std.sync.Mutex.into_inner(move board)
+        std.sys.Stdio.write_out(report(p))?
+        return 0
+    }
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move jobs)
+    let halt = std.sync.Atomic.new(false)
+    let before = read_disk(root)
+    scope {
+        let surveying = fork { survey(opts, board, stop, inbox, waker) }
+        let cleaning = fork {
+            let _ = std.tasks.for_n_bounded<bool>(CLEANERS, CLEANERS, { _ => clean_loop(root, home, jobs, board, halt, inbox, waker); true })
+        }
+        show(mut p, board, jobs, halt, wake, inbox)
+        // Whatever was not started yet stays; a deletion that was is finished.
+        stop.store(true, .Release)
+        halt.store(true, .Release)
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move cleaning)
+        let _ = board.with { mut b => p.take(mut b) }
+        std.tasks.Task.join_ok(move surveying)
+    }
+    let _ = std.sync.Mutex.into_inner(move board)
+    say_goodbye(p, before)?
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, MacSys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, walk.DarwinBulkSys,
+    } {
+        try {
+            run(cli.parse<Args>(std.os.args())?)?
+        } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => 0,
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("bigstuff: ${std.sys.IoError { kind, path }}")
+                1
+            }
+            u => cli.report(u),
+        }
+    }
+}

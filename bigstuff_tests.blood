@@ -1,0 +1,1016 @@
+namespace bigstuff
+
+test "log names" {
+    for name in ["a.log", "A.LOG", ".log", "error_log", "php_LOG", "a.log.1", "a.log.gz", "a.log.", "a.log2", "x.logs.log", "a.log-b.log.3"] {
+        assert is_log_name(name)
+    }
+    for name in ["", "log", "alog", "a.logs", "a.log22", "a.logx", "a_log.1", "a_log1", "catalog", "a.log-2026", "blog.txt"] {
+        assert !is_log_name(name)
+    }
+}
+
+test "rotated names" {
+    for name in ["a.log.1", "a.log.gz", "a.log.zst", "a.log.2026-12-25", "a.log-20261225", "x-2026-12-14.log.12"] {
+        assert is_rotated(name)
+    }
+    for name in ["", "1", "a.log", "web-2026-12-25.log", "a.log1", "a.log.12", "a.log.202", "a.log.20261", "a.log.1926-12-25", "error_log"] {
+        assert !is_rotated(name)
+    }
+}
+
+test "sizes and ages" {
+    assert human(0) == "0.0 MB"
+    assert human(5 * 1_048_576 + 524_288) == "5.5 MB"
+    assert human(3 * 1_073_741_824 / 2) == "1.50 GB"
+    assert short_size(0) == "0M" && short_size(45 * 1_048_576) == "45M" && short_size(999 * 1_048_576) == "999M"
+    assert short_size(1000 * 1_048_576) == "1.0G" && short_size(12 * 1_073_741_824) == "12.0G" && short_size(233 * 1_073_741_824) == "233G"
+    let day: i64 = 86_400_000_000_000
+    let now: i64 = 20_000 * day
+    assert short_age(now, now) == "today" && short_age(now + day, now) == "today" && short_age(0, now) == ""
+    assert short_age(now - day, now) == "1d" && short_age(now - 13 * day, now) == "13d"
+    assert short_age(now - 21 * day, now) == "3w" && short_age(now - 100 * day, now) == "3mo" && short_age(now - 800 * day, now) == "2y"
+}
+
+test "paths as shown" {
+    assert shorten("/h/me/Sites/a/vendor", "/h/me/Sites", "/h/me") == "a/vendor"
+    assert shorten("/h/me/.cache/uv", "/h/me/Sites", "/h/me") == "~/.cache/uv"
+    assert shorten("/h/me/Sites2/a", "/h/me/Sites", "/h/me") == "~/Sites2/a"
+    assert shorten("/opt/a", "/h/me/Sites", "/h/me") == "/opt/a"
+    assert shorten("/opt/a", "", "/h/me") == "/opt/a"
+}
+
+test "flags" {
+    let plain = cli.parse<Args>([])?
+    assert plain.size == 10 && !plain.list && !plain.projects && plain.dir is .None
+    let all = cli.parse<Args>(["-lp", "-s", "20", "/tmp"])?
+    assert all.size == 20 && all.list && all.projects
+    assert (all.dir ?? "") == "/tmp"
+}
+
+test "a directory only counts next to its project file" {
+    let none = Markers {}
+    for name in ["node_modules", "vendor", "target", "dist", "build", "out", ".cache", "venv", "Pods", ".next"] {
+        assert classify(name, none) is .None
+    }
+    let node = Markers { node: true }
+    assert classify("node_modules", node) is .Some(.Deps)
+    assert classify("dist", node) is .Some(.Build)
+    assert classify(".turbo", node) is .Some(.Cache)
+    assert classify("vendor", node) is .None
+    assert classify("target", node) is .None
+    assert classify("vendor", Markers { php: true }) is .Some(.Deps)
+    assert classify("dist", Markers { php: true }) is .None
+    assert classify("target", Markers { rust: true }) is .Some(.Build)
+    // Local databases and state live here, so these are never offered.
+    for name in [".wrangler", ".terraform", "storage", "var", "src", "public", ".git"] {
+        assert classify(name, Markers.all()) is .None
+    }
+}
+
+priv fn write(path: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.OsPath.from_bytes(std.path.OsPath.from_str(path).parent() ?? b"/").to_str_lossy())?
+    std.sys.write_text(path, "x".repeat(bytes))?
+}
+
+priv fn git(dir: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let all: Vec<str> = ["-C", dir.clone(), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for a in args { all.push(a.clone()) }
+    let _ = std.sys.Process.run(std.sys.Command { args: all, ..std.sys.command("git") })?
+}
+
+/// What a whole survey puts on the screen, by the ids that the current tab shows.
+priv fn surveyed(root: str, home: str) -> Picker needs {
+    MacSys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, walk.DarwinBulkSys,
+} {
+    let board = std.sync.Mutex.new(Board {})
+    let stop = std.sync.Atomic.new(false)
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<Msg>(4)
+    survey(SurveyOptions { root: root.clone(), home: home.clone(), projects: true, min_bytes: 50_000, progress: false }, board, stop, inbox, waker)
+    let p = Picker.new("test", 50_000, 0)
+    let b = std.sync.Mutex.into_inner(move board)
+    let _ = p.take(mut b)
+    std.sync.Channel.release(move inbox)
+    terminal.WakeChannel.close(move wake)
+    p
+}
+
+priv fn labels_of(p: Picker) -> Vec<str> {
+    let labels = [p.items[id].label.clone() for id in p.rows]
+    labels.sort_by { a, b => std.Ord.cmp(a, b) }
+    labels
+}
+
+test "finds what can be made again, with its size, and leaves out what git tracks" {
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        write("$root/app/package.json", 2)?
+        write("$root/app/node_modules/a/index.js", 300_000)?
+        write("$root/app/node_modules/a/node_modules/b/index.js", 200_000)?
+        write("$root/app/node_modules/a/debug.log", 100_000)?
+        write("$root/app/dist/app.js", 90_000)?
+        write("$root/app/server.log", 80_000)?
+        write("$root/lib/package.json", 2)?
+        write("$root/lib/dist/committed.js", 90_000)?
+        write("$root/lib/.cache/blob", 70_000)?
+        write("$root/lib/.gitignore", 1)?
+        write("$root/src/vendor/ours.php", 90_000)?
+        std.sys.Fs.symlink("$root/app/node_modules", "$root/lib/node_modules")?
+        git("$root/lib", ["init", "-q"])?
+        git("$root/lib", ["add", "dist", "package.json"])?
+
+        let found = surveyed(root, "")
+        let bytes: Map<str, u64> = Map.new()
+        for item in found.items { assert item.known is .Fully && item.newest_ns > 0; bytes.insert(item.label.clone(), item.bytes) }
+        assert bytes.len() == 4
+        let whole = bytes.lookup("app/node_modules") ?? 0
+        assert whole >= 600_000 && whole < 700_000
+        assert (bytes.lookup("app/dist") ?? 0) >= 90_000 && (bytes.lookup("lib/.cache") ?? 0) >= 70_000
+        assert (bytes.lookup("app/server.log") ?? 0) == 80_000
+
+        for item in found.items { assert clean(item, "") is .Ok(_) }
+        assert !std.sys.Fs.exists("$root/app/node_modules")?
+        assert !std.sys.Fs.exists("$root/app/dist")?
+        assert std.sys.Fs.stat("$root/app/server.log")?.len == 0
+        assert std.sys.Fs.exists("$root/app/package.json")?
+        assert std.sys.Fs.exists("$root/lib/dist/committed.js")?
+        assert std.sys.Fs.exists("$root/src/vendor/ours.php")?
+        // Cleaning what has gone since is not an error.
+        for item in found.items { if !(item.kind is .Log) { assert clean(item, "") is .Ok(_) } }
+    }
+}
+
+test "git is asked once per repository, about the nearest one" {
+    let repos: Map<str, bool> = Map.new()
+    repos.insert("/r/a", true)
+    repos.insert("/r/a/sub", true)
+    assert owner_of("/r/a/dist", repos, "/r") == "/r/a"
+    assert owner_of("/r/a/sub/x/dist", repos, "/r") == "/r/a/sub"
+    assert owner_of("/r/ab/dist", repos, "/r") == "/r"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write("$root/a/dist/x", 1)?
+        write("$root/a/dist2/x", 1)?
+        write("$root/a/w*/x", 1)?
+        write("$root/b/dist/x", 1)?
+        git("$root/a", ["init", "-q"])?
+        git("$root/a", ["add", "dist"])?
+        let all: Vec<str> = ["$root/a/dist", "$root/a/dist2", "$root/a/w*", "$root/b/dist"]
+        let owners: Vec<str> = ["$root/a"]
+        assert find_tracked(all.view_of(), owners.view_of(), root) == [true, false, false, false]
+        // A repository that git cannot read keeps everything in it.
+        write("$root/a/.git/index", 5)?
+        assert find_tracked(all.view_of(), owners.view_of(), root) == [true, true, true, false]
+    }
+}
+
+/// The answers from the index and from git itself, which must be the same. `None` when only git can tell.
+priv fn both(repo: str, inner: [str]) -> Option<Vec<bool>> needs { std.sys.Fs, std.sys.Process } {
+    let theirs = ask_tracked(repo, inner)
+    if read_tracked(repo, inner) is .Some(ours) { assert ours == theirs; .Some(ours.clone()) } else { .None }
+}
+
+test "the index of git is read in all its forms" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let inner: Vec<str> = ["dist", "dist2", "a/dist", "a/di", "z/node_modules", "new", "link", "none"]
+        let expected = [true, false, true, false, false, true, true, false]
+        for kind in ["sha1", "sha256"] {
+            let repo = "$root/$kind"
+            std.sys.Fs.make_dir_all(repo)?
+            git(repo, ["init", "-q", "-b", "main", "--object-format=$kind"])?
+            // A repository without an index tracks nothing.
+            assert both(repo, inner.view_of()) == .Some([false for _ in inner])
+            for file in ["dist/x", "a/dist/deep/er/file", "a/dist/deep/er/file2", "a/distant", "a/b", "file", "z/node_modulesx"] { write("$repo/$file", 3)? }
+            // Names of every length up to a full round of padding, and one too long for its length field.
+            for n in 1..18u64 { write("$repo/pad/${"n".repeat(n)}", 1)? }
+            write("$repo/long/${"l".repeat(200)}/${"m".repeat(200)}/x", 1)?
+            std.sys.Fs.symlink("file", "$repo/link")?
+            git(repo, ["add", "-A"])?
+            write("$repo/new/x", 1)?
+            for version in ["2", "3", "4"] {
+                git(repo, ["update-index", "--index-version", version.clone()])?
+                assert both(repo, inner.view_of()) == .Some([true, false, true, false, false, false, true, false])
+            }
+            // Only announced, which takes the longer form of an entry.
+            git(repo, ["add", "-N", "new/x"])?
+            assert both(repo, inner.view_of()) == .Some(expected.to_vec())
+            git(repo, ["update-index", "--index-version", "2"])?
+            assert both(repo, inner.view_of()) == .Some(expected.to_vec())
+        }
+    }
+}
+
+test "what the index does not settle is asked from git" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$root/repo"
+        for file in ["dist/x", "in/dist/x", "in/file", "out/dist/x", "file"] { write("$repo/$file", 3)? }
+        git(repo, ["init", "-q", "-b", "main"])?
+        git(repo, ["add", "-A"])?
+        git(repo, ["commit", "-qm", "one"])?
+        let inner: Vec<str> = ["dist", "out/dist", "none"]
+        let paths = ["$repo/$p" for p in inner]
+        let owners: Vec<str> = [repo.clone()]
+        assert both(repo, inner.view_of()) == .Some([true, true, false])
+        // Accents can be spelled in two ways.
+        assert read_tracked(repo, ["caf\u{e9}"]) is .None
+
+        // A worktree has an index of its own.
+        git(repo, ["worktree", "add", "-q", "-b", "side", "$root/side"])?
+        git("$root/side", ["rm", "-rq", "out"])?
+        assert both("$root/side", inner.view_of()) == .Some([true, false, false])
+
+        // Split over two files.
+        git(repo, ["update-index", "--split-index"])?
+        assert read_tracked(repo, inner.view_of()) is .None
+        assert find_tracked(paths.view_of(), owners.view_of(), root) == [true, true, false]
+        git(repo, ["update-index", "--no-split-index"])?
+        assert both(repo, inner.view_of()) is .Some(_)
+
+        // Whole folders as one entry.
+        git(repo, ["sparse-checkout", "init", "--cone", "--sparse-index"])?
+        git(repo, ["sparse-checkout", "set", "in"])?
+        assert read_tracked(repo, inner.view_of()) is .None
+        assert find_tracked(paths.view_of(), owners.view_of(), root) == [true, true, false]
+
+        // Files that are somewhere else than the repository.
+        write("$root/moved/dist/x", 1)?
+        git("$root/moved", ["init", "-q", "--separate-git-dir", "$root/state"])?
+        git("$root/moved", ["add", "-A"])?
+        assert both("$root/moved", inner.view_of()) == .Some([true, false, false])
+        write("$root/other/dist/x", 1)?
+        git("$root/other", ["init", "-q"])?
+        git("$root/other", ["config", "core.worktree", "$root/moved"])?
+        assert read_tracked("$root/other", inner.view_of()) is .None
+
+        // A folder in a repository that the search did not see, and one in none.
+        assert find_tracked(["$repo/in/dist"], [], "$repo/in") == [true]
+        assert is_outside_git("$root/moved") == false
+        write("$root/free/dist/x", 1)?
+        assert is_outside_git("$root/free") && find_tracked(["$root/free/dist"], [], "$root/free") == [false]
+        // Damaged `.git` folders make git look further up, so that is not up to us.
+        write("$root/free/.git/index", 5)?
+        assert read_tracked("$root/free", ["dist"]) is .None
+    }
+}
+
+test "a damaged index gives no answer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path().clone()
+        for file in ["dist/x", "b/c", "longer/name/than/that"] { write("$repo/$file", 3)? }
+        git(repo, ["init", "-q"])?
+        git(repo, ["add", "-A"])?
+        for version in ["2", "4"] {
+            git(repo, ["update-index", "--index-version", version.clone()])?
+            let whole = std.sys.Fs.read("$repo/.git/index")?
+            assert match_index(whole, ["dist"]) == .Some([true])
+            for cut in 0..whole.len() { assert match_index(whole.view_of()[0..cut], ["dist"]) is .None }
+            for at in [0u64, 7, 11, 73] {
+                let bad = whole.clone()
+                bad[at] = bad[at] ^ 0x15
+                assert match_index(bad, ["dist"]) is .None
+            }
+        }
+    }
+}
+
+test "worktrees are listed as git does" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$root/repo"
+        write("$repo/file", 1)?
+        git(repo, ["init", "-q", "-b", "main"])?
+        assert read_worktrees(repo) is .Some(none) && none.is_empty()
+        git(repo, ["add", "-A"])?
+        git(repo, ["commit", "-qm", "one"])?
+        for name in ["one", "two words", "gone", "locked", "loose"] {
+            git(repo, ["worktree", "add", "-q", "-b", "feat/${name[0..3]}", "$root/$name"])?
+        }
+        git("$root/loose", ["checkout", "-q", "--detach"])?
+        git(repo, ["worktree", "lock", "--reason", "a disk", "$root/locked"])?
+        std.sys.Fs.rename("$root/gone", "$root/elsewhere")?
+        let ours = read_worktrees(repo) ?? []
+        let theirs = ask_worktrees(repo)
+        theirs.sort_by { a, b => std.Ord.cmp(a.path, b.path) }
+        assert ours.len() == 5 && theirs.len() == 5
+        for i in 0..5u64 {
+            assert ours[i].path == theirs[i].path && ours[i].branch == theirs[i].branch
+            assert ours[i].locked == theirs[i].locked && ours[i].gone == theirs[i].gone
+        }
+        assert (repo_of("$root/two words") ?? "") == repo
+        // Anything odd is left to git.
+        std.sys.write_text("$repo/.git/worktrees/one/gitdir", "../somewhere\n")?
+        assert read_worktrees(repo) is .None
+    }
+}
+
+test "the kernel tells where programs run and how full the disk is" {
+    provide { std.sys.Host, MacSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let running = read_running() ?? []
+        assert !running.is_empty() && !running.contains(root)
+        // A program that runs in the folder finds itself there.
+        let seen = std.sys.Process.run(std.sys.Command { args: ["-a", "-w", "-d", "cwd", "-p", "${std.sys.Process.pid()}", "-Fn"], ..std.sys.command("/usr/sbin/lsof") })?.stdout
+        let mine = [line[1..line.len()].clone() for line in seen.split("\n") if line.starts_with("n/")]
+        assert mine.len() == 1 && running.contains(mine[0])
+
+        let disk = read_volume(root) ?? Disk {}
+        let df = std.sys.Process.run(std.sys.Command { args: ["-Pk", root.clone()], ..std.sys.command("/bin/df") })?.stdout
+        assert disk.total > 0 && df.contains(" ${disk.total / 1024} ") && disk.free < disk.total
+        assert read_volume("$root/none") is .None
+    }
+}
+
+test "work that git got to know since the list was made is not deleted" {
+    provide { std.sys.Host, MacSys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        write("$root/app/web/dist/x", 1)?
+        write("$root/app/web/node_modules/x", 1)?
+        write("$root/loose/dist/x", 1)?
+        git("$root/app", ["init", "-q"])?
+        git("$root/app", ["add", "web/dist"])?
+        let item = Item { kind: .Build, path: std.path.OsPath.from_str("$root/app/web/dist") }
+        assert clean(item, "") is .Err(why) && why.contains("git")
+        assert std.sys.Fs.exists("$root/app/web/dist/x")?
+        assert clean(Item { kind: .Deps, path: std.path.OsPath.from_str("$root/app/web/node_modules") }, "") is .Ok(_)
+        assert clean(Item { kind: .Build, path: std.path.OsPath.from_str("$root/loose/dist") }, "") is .Ok(_)
+        assert !std.sys.Fs.exists("$root/app/web/node_modules")? && !std.sys.Fs.exists("$root/loose/dist")?
+    }
+}
+
+test "a hard-linked file counts only when every name of it goes" {
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write("$root/target/deps/one", 200_000)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/target/deps/one"), std.path.OsPath.from_str("$root/target/one"))?
+        write("$root/store/two", 200_000)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/store/two"), std.path.OsPath.from_str("$root/target/two"))?
+        let items: Vec<Item> = [Item { kind: .Build, path: std.path.OsPath.from_str("$root/target") }]
+        let cells = [Cell.new() for _ in 0..1u64]
+        let stop = std.sync.Atomic.new(false)
+        let _ = measure(items.view_of(), cells.view_of(), [0], Map.new(), 0, stop)
+        let (bytes, _, done) = cells[0].read()
+        assert done && bytes >= 200_000 && bytes < 300_000
+    }
+}
+
+test "cleaning never follows a symlink" {
+    provide { std.sys.Host, MacSys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        write("$root/precious/file", 10)?
+        std.sys.Fs.symlink("$root/precious", "$root/node_modules")?
+        assert clean(Item { kind: .Deps, path: std.path.OsPath.from_str("$root/node_modules") }, "") is .Err(_)
+        // A link inside a deleted directory goes, what it points to stays.
+        write("$root/app/node_modules/a", 10)?
+        std.sys.Fs.symlink("$root/precious", "$root/app/node_modules/link")?
+        assert clean(Item { kind: .Deps, path: std.path.OsPath.from_str("$root/app/node_modules") }, "") is .Ok(_)
+        assert !std.sys.Fs.exists("$root/app/node_modules")?
+        assert std.sys.Fs.exists("$root/precious/file")?
+    }
+}
+
+test "the list of worktrees" {
+    let text = "worktree /r/a\nHEAD 1\nbranch refs/heads/main\n\nworktree /r/b c\nHEAD 2\nbranch refs/heads/feat/x\nlocked on a disk\n\nworktree /r/d\nHEAD 3\ndetached\nprunable gitdir file points to non-existent location\n"
+    let found = parse_worktrees(text)
+    assert found.len() == 2
+    assert found[0].path == "/r/b c" && found[0].branch == "feat/x" && found[0].locked && !found[0].gone
+    assert found[1].path == "/r/d" && found[1].branch == "" && found[1].gone
+    assert parse_worktrees("").is_empty()
+    assert is_within("/R/a/b", "/r/A") && is_within("/r/a", "/r/a") && !is_within("/r/ab", "/r/a")
+}
+
+test "what goes along with a worktree" {
+    for name in ["node_modules/", "dist/", ".DS_Store", "a/bootstrap/cache/x.php", "x.log", ".ddev/.webimageBuild/"] { assert is_remade(name) }
+    for name in [".env", ".dev.vars", ".wrangler/", "data/", ".ddev/.env", "storage/app/", "web/uploads/"] { assert !is_remade(name) }
+    assert also_text([]) == "" && also_text([".env"]) == "also deletes .env"
+    assert also_text([".env", "data/", "x", "y"]) == "also deletes .env, data/ and 2 more"
+}
+
+test "only a finished worktree is offered, and only git removes it" {
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$root/repo"
+        write("$repo/file", 1)?
+        write("$repo/.gitignore", 0)?
+        std.sys.write_text("$repo/.gitignore", "node_modules\n.env\n")?
+        git(repo, ["init", "-q", "-b", "main"])?
+        git(repo, ["add", "-A"])?
+        git(repo, ["commit", "-qm", "one"])?
+        for name in ["done", "dirty", "secret", "ahead", "locked", "ddev", "busy", "detached"] { git(repo, ["worktree", "add", "-q", "-b", name.clone(), "$root/$name"])? }
+        write("$root/done/node_modules/x", 10)?
+        write("$root/dirty/new", 10)?
+        write("$root/secret/.env", 10)?
+        write("$root/ahead/new", 10)?
+        git("$root/ahead", ["add", "-A"])?
+        git("$root/ahead", ["commit", "-qm", "two"])?
+        git("$root/detached", ["checkout", "-q", "--detach"])?
+        git(repo, ["worktree", "lock", "$root/locked"])?
+
+        let usage = Usage { running: ["$root/busy/deep/down", "/"], ddev: ["$root/ddev"] }
+        let later = std.sys.Clock.wall().ns + 2 * 86_400_000_000_000
+        let (items, kept) = find_worktrees([repo.clone()], [], root, true, .Some(usage), later)
+        let names = [shorten(item.path.to_str_lossy(), root, "") for item in items]
+        names.sort_by { a, b => std.Ord.cmp(a, b) }
+        assert names == ["detached", "done", "secret"]
+        for item in items { assert item.careful == item.path.to_str_lossy().ends_with("/secret") }
+        assert kept.text().starts_with("Kept 5 worktrees: ")
+        for why in ["1 with changes", "1 not merged", "1 locked", "1 with a DDEV project", "1 in use"] { assert kept.text().contains(why) }
+
+        // Without knowing what is in use, none is offered; and what was made today is not finished.
+        assert find_worktrees([repo.clone()], [], root, true, .None, later).0.is_empty()
+        assert find_worktrees([repo.clone()], [], root, true, .Some(Usage { running: ["/"], ddev: [] }), std.sys.Clock.wall().ns).0.is_empty()
+        // The same check runs again before removing, so this one, made today, stays.
+        for item in items { assert clean(item, "") is .Err(_) }
+        assert std.sys.Fs.exists("$root/done/file")?
+        // A worktree is found from its own folder too.
+        assert (repo_of("$root/done") ?? "") == repo
+    }
+}
+
+test "removing a worktree keeps its branch, and refuses new changes" {
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$root/repo"
+        write("$repo/file", 1)?
+        git(repo, ["init", "-q", "-b", "main"])?
+        git(repo, ["add", "-A"])?
+        git(repo, ["commit", "-qm", "one"])?
+        for name in ["done", "changed"] {
+            git(repo, ["worktree", "add", "-q", "-b", name.clone(), "$root/$name"])?
+            // As if it was made long ago.
+            for file in ["HEAD", "logs/HEAD"] {
+                let _ = std.sys.Process.run(std.sys.Command { args: ["-t", "202001010000", "$repo/.git/worktrees/$name/$file"], ..std.sys.command("/usr/bin/touch") })?
+            }
+        }
+        write("$root/changed/new", 10)?
+        assert remove_worktree(repo, Item { kind: .Tree, path: std.path.OsPath.from_str("$root/done") }, "") is .Ok(_)
+        assert !std.sys.Fs.exists("$root/done")?
+        assert remove_worktree(repo, Item { kind: .Tree, path: std.path.OsPath.from_str("$root/changed") }, "") is .Err(_)
+        assert std.sys.Fs.exists("$root/changed/new")?
+        git(repo, ["rev-parse", "--verify", "-q", "refs/heads/done"])?
+    }
+}
+
+test "what Docker keeps" {
+    assert parse_size("7.368GB") == 7_368_000_000 && parse_size("447.5kB") == 447_500 && parse_size("0B") == 0 && parse_size("N/A") == 0
+    let projects = parse_projects("shop:\n    approot: /r/shop\nshop-new:\n    approot: \"/r/shop new\"\nbroken:\n")
+    assert projects.len() == 2 && projects[1].root == "/r/shop new"
+    let all = projects.view_of()
+    assert volume_note("shop-mariadb", "", all) == ("database of shop", true)
+    assert volume_note("shop-new-postgres", "", all) == ("database of shop-new", true)
+    assert volume_note("old-mariadb", "com.docker.compose.project=ddev-old", all) == ("database, DDEV project is gone", true)
+    assert volume_note("ddev-shop-web-cache", "", all) == ("package cache of shop", false)
+    assert volume_note("ddev-global-cache", "", all) == ("DDEV makes it again", false)
+    assert volume_note("ddev-shop_uploads", "", all) == ("unknown contents of shop", true)
+    assert volume_note("shopping-mariadb", "", all) == ("database", true)
+    assert volume_note("0a1b", "", all) == ("unknown contents", true)
+
+    let df = std.json.decode<Df>("""
+{"Images":[{"ID":"sha256:1","Repository":"node","Tag":"20","Containers":"0","UniqueSize":"1GB","CreatedAt":"2026-04-07 15:46:03 +0200 CEST","Size":"2GB"},
+{"ID":"sha256:1","Repository":"node","Tag":"old","Containers":"0","UniqueSize":"1GB","CreatedAt":"2026-04-07 15:46:03 +0200 CEST"},
+{"ID":"sha256:2","Repository":"mine","Tag":"latest","Containers":"0","UniqueSize":"2MB","CreatedAt":""},
+{"ID":"sha256:3","Repository":"used","Tag":"1","Containers":"1","UniqueSize":"3GB","CreatedAt":""},
+{"ID":"sha256:4","Repository":"ddev/ddev-webserver","Tag":"v1-shop-built","Containers":"0","UniqueSize":"4MB","CreatedAt":""}],
+"Volumes":[{"Name":"shop-mariadb","Labels":"","Links":"0","Size":"5MB"},{"Name":"live-mariadb","Labels":"","Links":"1","Size":"6MB"}],
+"BuildCache":[{"InUse":"false","Shared":"false","Size":"7MB"},{"InUse":"true","Shared":"false","Size":"8MB"},{"InUse":"false","Shared":"true","Size":"9MB"}],"Containers":null}
+""")?
+    let items = docker_items(df, all, ["sha256:2", "sha256:4"])
+    let labels = [item.label.clone() for item in items]
+    assert labels == ["image node:20", "image mine:latest", "image ddev/ddev-webserver:v1-shop-built", "volume shop-mariadb", "build cache"]
+    let careful = [item.careful for item in items]
+    assert careful == [false, true, false, true, false]
+    assert items[0].target is .Image { refs } && refs.len() == 2
+    assert items[4].bytes == 7_000_000
+    assert short_age(items[0].newest_ns, day_ns("2026-04-10")) == "3d"
+}
+
+test "sizes are remembered" {
+    let a = Item { kind: .Deps, path: std.path.OsPath.from_str("/r/a/vendor"), bytes: 5, newest_ns: 7, known: .Fully }
+    let b = Item { kind: .Deps, path: std.path.OsPath.from_str("/r/b/vendor"), bytes: 6, known: .Partly }
+    let old = parse_sizes("9\t9\t/r/gone/vendor\n8\t8\t/elsewhere/vendor\nrubbish\nx\ty\t/z\n")
+    assert old.len() == 2
+    let text = format_sizes([a, b], old, "/r")
+    assert text == "5\t7\t/r/a/vendor\n8\t8\t/elsewhere/vendor\n"
+}
+
+test "a survey starts from the last one, and checks all of it" {
+    provide { std.sys.Host, MacSys, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let (root, home) = ("$base/work", "$base/home")
+        for name in ["same", "gone", "source", "committed", "linked", "small"] {
+            write("$root/$name/package.json", 2)?
+            write("$root/$name/node_modules/x", if name == "small" { 10 } else { 90_000 })?
+        }
+        git("$root/committed", ["init", "-q"])?
+        assert labels_of(surveyed(root, home)) == ["committed/node_modules", "gone/node_modules", "linked/node_modules", "same/node_modules", "source/node_modules"]
+
+        std.sys.Fs.remove("$root/source/package.json")?
+        let _ = std.sys.Process.run(std.sys.Command { args: ["-r", "$root/gone/node_modules"], ..std.sys.command("/bin/rm") })?
+        git("$root/committed", ["add", "-f", "node_modules"])?
+        std.sys.Fs.rename("$root/linked", "$root/moved")?
+        std.sys.Fs.symlink("$root/moved", "$root/linked")?
+        write("$root/small/node_modules/y", 80_000)?
+        write("$root/new/package.json", 2)?
+        write("$root/new/node_modules/x", 70_000)?
+
+        // What is shown before the search is judged by the same rules.
+        let early = still_there(read_sizes(home), root, 50_000)
+        assert early.len() == 1 && early[0].path.to_str_lossy() == "$root/same/node_modules"
+
+        let p = surveyed(root, home)
+        assert labels_of(p) == ["moved/node_modules", "new/node_modules", "same/node_modules", "small/node_modules"]
+        for id in p.rows { assert p.items[id].known is .Fully && p.items[id].bytes >= 70_000 }
+    }
+}
+
+test "a search leaves quiet folders alone until they change" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bigstuff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        for name in ["a", "b", "c", "d"] { write("$root/images/$name/x.png", 10)? }
+        write("$root/logs/tiny.log", 10)?
+        let stop = std.sync.Atomic.new(false)
+        let later = std.sys.Clock.wall().ns + 1_000_000_000
+
+        let one = std.sync.Mutex.new(Stream {})
+        let first = search(ScanOptions { root: root.clone(), min_bytes: 1000, quiet_before_ns: later }, one, stop)
+        assert std.sync.Mutex.into_inner(move one).items.is_empty()
+        // The root, images and logs are not quiet: a log that is small now can grow.
+        assert first.dirs == 7 && first.quiet.len() == 4
+        // What changed only just now is read again next time.
+        let two = std.sync.Mutex.new(Stream {})
+        assert search(ScanOptions { root: root.clone(), min_bytes: 1000, quiet_before_ns: 1 }, two, stop).quiet.is_empty()
+        let _ = std.sync.Mutex.into_inner(move two)
+
+        let known = parse_quiet(format_quiet(first.quiet.view_of(), Map.new()).view_of())
+        assert known.len() == 4
+        write("$root/images/b/package.json", 2)?
+        write("$root/images/b/node_modules/x", 10)?
+        write("$root/images/c/big.log", 5000)?
+        write("$root/logs/tiny.log", 5000)?
+        std.sys.Fs.rename("$root/images/d", "$root/old")?
+        write("$root/images/d/vendor/x", 10)?
+        write("$root/images/d/composer.json", 2)?
+        let three = std.sync.Mutex.new(Stream {})
+        let second = search(ScanOptions { root: root.clone(), min_bytes: 1000, quiet: known, quiet_before_ns: later }, three, stop)
+        let found = [shorten(item.path.to_str_lossy(), root, "") for item in std.sync.Mutex.into_inner(move three).items]
+        found.sort_by { a, b => std.Ord.cmp(a, b) }
+        assert found == ["images/b/node_modules", "images/c/big.log", "images/d/vendor", "logs/tiny.log"]
+        // Only a was left alone, and perhaps the one that moved.
+        assert second.dirs == 6 || second.dirs == 7
+    }
+}
+
+test "quiet folders are remembered" {
+    let old: Map<u64, i64> = Map.new()
+    old.insert(1, 10)
+    old.insert(2, 20)
+    let raw = format_quiet([Quiet { inode: 2, changed_ns: 21 }, Quiet { inode: 3, changed_ns: -1 }], old)
+    let known = parse_quiet(raw.view_of())
+    assert known.len() == 3 && known.lookup(1) is .Some(a) && a == 10 && known.lookup(2) is .Some(b) && b == 21 && known.lookup(3) is .Some(c) && c == -1
+    // Anything that is not such a file is as good as none.
+    assert parse_quiet([]).is_empty() && parse_quiet(raw.view_of()[0..raw.len() - 1]).is_empty() && parse_quiet([1u8; 24]).is_empty()
+}
+
+test "all news gets to the screen, once" {
+    let b = Board { phase: .Measuring, kept: "k", docker: "d", unreadable: 3, disk: Disk { total: 9, free: 4 } }
+    let _ = b.add([Item { kind: .Deps, path: std.path.OsPath.from_str("/r") }])
+    b.gone = [0]
+    b.nested = [(0, 1)]
+    b.sizes = [SizeNow { id: 0, bytes: 1, newest_ns: 1, done: true }]
+    b.results.push((0, .Cleaned))
+    let first = b.take_news()
+    assert first.fresh.len() == 1 && first.gone.len() == 1 && first.nested.len() == 1 && first.sizes.len() == 1 && first.results.len() == 1
+    let second = b.take_news()
+    assert second.fresh.is_empty() && second.gone.is_empty() && second.nested.is_empty() && second.sizes.is_empty() && second.results.is_empty()
+    // What is not a piece of news stays, and so does the count that gives new items their ids.
+    assert second.count == 1 && second.phase is .Measuring && second.kept == "k" && second.docker == "d" && second.unreadable == 3 && second.disk.free == 4
+}
+
+test "news about items that are on the screen already" {
+    let p = sample()
+    key(mut p, ' ')
+    assert p.marked[0]
+    let b = Board { phase: .Done }
+    b.count = 4
+    let tree = b.add([Item { kind: .Tree, path: std.path.OsPath.from_str("/r/b"), label: "b", bytes: 250 * 1_048_576, known: .Fully }])
+    b.gone = [0]
+    b.nested = [(1, tree)]
+    let _ = p.take(mut b)
+    assert p.total() == (0, 0) && !p.shows(0) && p.items[1].inside is .Some(4)
+    // The size of the worktree includes what is inside it.
+    assert p.tab_total(0) == (4, 400 * 1_048_576)
+    assert b.gone.is_empty() && b.nested.is_empty()
+}
+
+priv fn sample() -> Picker {
+    let day: i64 = 86_400_000_000_000
+    let p = Picker.new("test", 1_048_576, 100 * day)
+    let b = Board { phase: .Done, disk: Disk { total: 1000 * 1_073_741_824, free: 154 * 1_073_741_824 } }
+    let _ = b.add([
+        Item { kind: .Deps, path: std.path.OsPath.from_str("/r/a/node_modules"), label: "a/node_modules", bytes: 300 * 1_048_576, newest_ns: 99 * day, known: .Fully },
+        Item { kind: .Build, path: std.path.OsPath.from_str("/r/b/target"), label: "b/target", bytes: 200 * 1_048_576, newest_ns: 10 * day, known: .Fully },
+        Item { kind: .Log, path: std.path.OsPath.from_str("/r/c.log"), label: "c.log", bytes: 100 * 1_048_576, newest_ns: 50 * day, known: .Fully },
+        Item { kind: .Docker, path: std.path.OsPath.from_str(""), target: .Volume { name: "x-mariadb" }, label: "volume x-mariadb", note: "database of x", careful: true, bytes: 50 * 1_048_576, known: .Fully },
+    ])
+    let _ = p.take(mut b)
+    // Long after the rows moved.
+    p.clock = 60_000_000_000
+    p
+}
+
+priv fn key(mut p: Picker, code: u32) -> tui.Action {
+    p.on_event(terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS })
+}
+
+test "choosing" {
+    let p = sample()
+    assert key(mut p, terminal.KEY_ENTER) is .Redraw
+    assert !p.asking
+    key(mut p, ' ')
+    key(mut p, ' ')
+    assert p.marked == [true, true, false, false] && p.table.selected == 2
+    key(mut p, 'x')
+    p.table.select(2, 4, 10)
+    key(mut p, 'x')
+    assert p.marked == [true, true, false, false]
+    assert p.total() == (2, 500 * 1_048_576)
+    // The order and the tab change what is shown, never what is marked. What has no date comes last.
+    key(mut p, 's')
+    assert p.rows == [1, 2, 0, 3]
+    key(mut p, '5')
+    assert p.rows == [2]
+    key(mut p, 'a')
+    assert p.marked == [true, true, true, false]
+    key(mut p, 'a')
+    assert p.marked == [true, true, false, false]
+}
+
+test "a database is never marked along with the rest" {
+    let p = sample()
+    key(mut p, 'a')
+    assert p.marked == [true, true, true, false]
+    key(mut p, 'a')
+    assert p.marked == [false, false, false, false]
+    key(mut p, '7')
+    key(mut p, 'a')
+    assert p.marked == [false, false, false, false]
+    key(mut p, ' ')
+    assert p.marked == [false, false, false, true] && p.careful_labels() == ["volume x-mariadb"]
+}
+
+test "nothing is cleaned up without a yes" {
+    let p = sample()
+    key(mut p, 'y')
+    assert p.queue.is_empty()
+    key(mut p, ' ')
+    key(mut p, terminal.KEY_ENTER)
+    assert p.asking
+    key(mut p, terminal.KEY_ENTER)
+    key(mut p, ' ')
+    assert p.asking && p.queue.is_empty()
+    key(mut p, terminal.KEY_ESCAPE)
+    assert !p.asking && p.queue.is_empty()
+    key(mut p, terminal.KEY_ENTER)
+    // Letting go of a key is not pressing it.
+    let _ = p.on_event(terminal.Event.Key { code: 'y', mods: 0, kind: terminal.KEY_RELEASE })
+    assert p.queue.is_empty()
+    key(mut p, 'y')
+    assert p.queue == [0] && p.busy == 1 && !p.asking && p.marked == [false, false, false, false]
+}
+
+test "cleaning up goes on while the list is open" {
+    let p = sample()
+    key(mut p, 'a')
+    key(mut p, terminal.KEY_ENTER)
+    key(mut p, 'y')
+    assert p.queue == [0, 1, 2]
+    p.queue.clear()
+    // What is being cleaned up cannot be marked again.
+    key(mut p, 'g')
+    key(mut p, ' ')
+    assert !p.marked[0]
+    // Quitting waits for what has started.
+    assert key(mut p, 'q') is .Redraw
+    assert p.leaving
+    let b = Board { phase: .Done }
+    b.results.push((0, .Cleaned))
+    assert !p.take(mut b)
+    assert p.states[0] is .Gone && p.freed == 300 * 1_048_576
+    // It stays in view with how it went, until the user moves on.
+    assert p.rows == [0, 1, 2, 3] && p.tab_total(0).0 == 3
+    b.results.push((1, .Skipped))
+    b.results.push((2, .Failed { why: "no" }))
+    assert p.take(mut b)
+    assert p.states[1] is .Idle && p.states[2] is .Failed { .. } && p.cleaned == 1 && p.busy == 0
+    key(mut p, '1')
+    assert p.rows == [1, 2, 3]
+}
+
+test "the screen shows how cleaning up goes" {
+    let p = sample()
+    p.table.select(1, 4, 10)
+    key(mut p, ' ')
+    key(mut p, ' ')
+    key(mut p, terminal.KEY_ENTER)
+    key(mut p, 'y')
+    assert p.rows == [1, 2, 0, 3] && p.table.selected == 0
+    for (cols, rows) in [(48u16, 30u16), (110, 40)] {
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        app.draw { mut v => p.draw(mut v) }
+        assert app.contains("cleaning, 2 to go") && app.contains("CLEAN") && app.contains("0 of 2 done") && app.contains("cleaning up…")
+    }
+    let b = Board { phase: .Done }
+    b.results.push((1, .Cleaned))
+    let _ = p.take(mut b)
+    let app = tui.TestApp.new<Msg>(48, 30)
+    app.draw { mut v => p.draw(mut v) }
+    assert app.contains("1 of 2 done") && app.contains("✓ b/target") && app.contains("cleaned up")
+    b.results.push((2, .Failed { why: "not allowed" }))
+    let _ = p.take(mut b)
+    app.draw { mut v => p.draw(mut v) }
+    assert app.contains("! c.log") && app.contains("not allowed") && app.contains("1 failed")
+}
+
+test "what is inside a worktree goes along with it" {
+    let p = Picker.new("test", 0, 0)
+    let items: Vec<Item> = [
+        Item { kind: .Deps, path: std.path.OsPath.from_str("/r/tree/node_modules") },
+        Item { kind: .Deps, path: std.path.OsPath.from_str("/r/treehouse/node_modules"), bytes: 7, known: .Fully },
+    ]
+    nest(mut items, [Item { kind: .Tree, path: std.path.OsPath.from_str("/r/tree") }])
+    assert items[0].inside is .Some(2) && items[1].inside is .None && items.len() == 3
+    let b = Board {}
+    let _ = b.add(move items)
+    b.sizes = [SizeNow { id: 0, bytes: 10, newest_ns: 1, done: true }, SizeNow { id: 2, bytes: 15, newest_ns: 1, done: true }]
+    let _ = p.take(mut b)
+    assert p.tab_total(0) == (3, 22) && p.tab_total(1) == (2, 17) && p.tab_total(5) == (1, 15)
+    key(mut p, 'a')
+    assert p.total() == (2, 22)
+    key(mut p, terminal.KEY_ENTER)
+    key(mut p, 'y')
+    assert p.queue == [1, 2] && p.busy == 2 && p.states[0] is .Cleaning
+    b.results.push((2, .Failed { why: "in use" }))
+    let _ = p.take(mut b)
+    assert p.states[0] is .Idle && p.states[2] is .Failed { .. }
+}
+
+test "rows stay put while someone is choosing" {
+    let p = Picker.new("test", 5, 0)
+    p.clock = 10_000_000_000
+    let b = Board { phase: .Measuring }
+    let item = Item { kind: .Deps, path: std.path.OsPath.from_str("/r"), label: "x" }
+    let _ = b.add([item.clone(), item.clone(), Item { bytes: 50, known: .Before, ..item.clone() }])
+    let _ = p.take(mut b)
+    assert p.rows == [2, 0, 1]
+    // The size of the last run stays until the new one is complete.
+    b.sizes = [SizeNow { id: 1, bytes: 90, newest_ns: 1, done: false }, SizeNow { id: 2, bytes: 3, newest_ns: 1, done: false }]
+    p.clock += 1_500_000_000
+    let _ = p.take(mut b)
+    assert p.rows == [1, 2, 0] && p.items[2].bytes == 50
+    // A tap right after the rows moved was meant for another one.
+    assert p.update(Msg.Toggle { id: 1 }) is .None
+    p.clock += 600_000_000
+    let _ = p.update(Msg.Toggle { id: 2 })
+    assert p.marked == [false, false, true] && p.table.selected == 1
+    b.sizes = [SizeNow { id: 0, bytes: 200, newest_ns: 1, done: true }, SizeNow { id: 1, bytes: 2, newest_ns: 1, done: true }]
+    p.clock += 1_500_000_000
+    let _ = b.add([Item { bytes: 900, known: .Fully, ..item.clone() }])
+    let _ = p.take(mut b)
+    assert p.rows == [1, 2, 0, 3]
+    // Left alone, the list is put in order, and the cursor stays on its item.
+    p.clock += 1_000_000_000
+    let _ = p.take(mut b)
+    assert p.rows == [3, 0, 2] && p.rows[p.table.selected] == 2
+}
+
+/// Taps the first place on screen that says `text`.
+priv fn tap(mut app: tui.TestApp<Msg>, mut p: Picker, text: str) {
+    app.draw { mut v => p.draw(mut v) }
+    for y in 0..40u64 {
+        let line = app.row(y)
+        if line.contains(text) {
+            let col = line[0..line.find(text) ?? 0].str_width().to_u16()
+            if app.click(col, y.to_u16()) is .Some(i) { let _ = p.update(app.rt.view.msgs[i]) }
+            app.draw { mut v => p.draw(mut v) }
+            return
+        }
+    }
+    assert false
+}
+
+test "a big screen has a meter for each kind" {
+    let p = sample()
+    let app = tui.TestApp.new<Msg>(110, 40)
+    app.draw { mut v => p.draw(mut v) }
+    assert app.contains("4 items") && app.contains("154G free") && app.contains("1 All") && app.contains("7 Docker")
+    assert app.contains("○   300M") && app.contains("1d deps") && app.contains("◇    50M") && app.contains("database of x")
+    tap(mut app, mut p, "3mo build")
+    assert p.marked == [false, true, false, false] && app.contains("●   200M")
+    assert app.contains("1 selected") && app.contains("154G → 154G free")
+    tap(mut app, mut p, "7 Docker")
+    assert p.tab == 6 && !app.contains("b/target")
+    tap(mut app, mut p, "volume x-mariadb")
+    tap(mut app, mut p, "enter clean up")
+    assert app.contains("Clean up 2 items, 250M?") && app.contains("No way back for volume x-mariadb")
+    tap(mut app, mut p, "n: Cancel")
+    assert !p.asking && p.queue.is_empty()
+}
+
+test "a phone screen shows whole names and works by tapping" {
+    let p = sample()
+    p.items[0].label = "client-portal/apps/website/node_modules"
+    let app = tui.TestApp.new<Msg>(48, 30)
+    app.draw { mut v => p.draw(mut v) }
+    assert app.contains("○ client-portal/apps/website/node_modules")
+    assert app.contains("300M 1d    deps") && app.contains("50M       database of x")
+    assert app.contains("All  Deps  Builds  Caches  Logs  Trees  Docker")
+    assert app.contains("space pick a all s oldest enter clean q quit")
+    assert !app.contains("…")
+    let small = tui.TestApp.new<Msg>(40, 14)
+    small.draw { mut v => p.draw(mut v) }
+    assert small.contains("a all s oldest enter clean q quit") && small.contains("All Dep Build Cache Log Tree Docker")
+    assert p.page == 5
+
+    tap(mut app, mut p, "b/target")
+    assert p.marked == [false, true, false, false] && p.table.selected == 1
+    tap(mut app, mut p, "100M")
+    assert p.marked == [false, true, true, false]
+    tap(mut app, mut p, "Logs")
+    assert p.tab == 4 && !app.contains("b/target")
+    tap(mut app, mut p, "s oldest")
+    assert p.oldest_first
+    // A second tap on the same spot does not confirm.
+    let spot: (u16, u16) = (33, 29)
+    if app.click(spot.0, spot.1) is .Some(i) { let _ = p.update(app.rt.view.msgs[i]) }
+    app.draw { mut v => p.draw(mut v) }
+    assert p.asking
+    if app.click(spot.0, spot.1) is .Some(i) { let _ = p.update(app.rt.view.msgs[i]) }
+    assert p.asking && p.queue.is_empty()
+    tap(mut app, mut p, "Cancel")
+    assert !p.asking && p.queue.is_empty()
+    tap(mut app, mut p, "enter clean")
+    tap(mut app, mut p, "y: Clean up")
+    assert p.queue == [1, 2]
+}
+
+test "both looks fit the background of the terminal" {
+    let p = sample()
+    assert p.look is .Night
+    let _ = p.on_event(terminal.Event.Background { light: true, rgb: .None })
+    assert p.look is .Paper
+}
+
+/// The totals counted from scratch, to compare with the ones that are kept up to date.
+priv fn recount(p: Picker) -> (Vec<Sum>, Sum, u64, u64) {
+    let tabs = [Sum {} for _ in 0..TAB_COUNT]
+    let chosen = Sum {}
+    let careful: u64 = 0
+    let failed: u64 = 0
+    for i in 0..p.items.len() {
+        let bytes = p.items[i].bytes
+        let is_inside = p.items[i].inside is .Some(_)
+        let goes_along = if p.items[i].inside is .Some(t) { p.marked[t] } else { false }
+        if p.states[i] is .Failed { .. } { failed += 1 }
+        if !(p.states[i] is .Gone) && p.shows(i) {
+            for t in 0..TAB_COUNT {
+                let here = t == 0 || t == match p.items[i].kind { .Deps => 1, .Build => 2, .Cache => 3, .Log => 4, .Tree => 5, .Docker => 6 }
+                if here { tabs[t] = Sum { count: tabs[t].count + 1, bytes: tabs[t].bytes + (if t == 0 && is_inside { 0 } else { bytes }) } }
+            }
+        }
+        if p.marked[i] {
+            if !goes_along { chosen = Sum { count: chosen.count + 1, bytes: chosen.bytes + bytes } }
+            if p.items[i].careful { careful += 1 }
+        }
+    }
+    (tabs, chosen, careful, failed)
+}
+
+test "the running totals stay equal to a full count" (seed: u64, mut t: std.Tape) {
+    let p = Picker.new("test", 20, 0)
+    let b = Board { phase: .Measuring }
+    let kinds = [Kind.Deps, Kind.Build, Kind.Cache, Kind.Log, Kind.Docker]
+    let first: Vec<Item> = []
+    for i in 0..30u64 {
+        first.push(Item { kind: if i < 4 { Kind.Tree } else { kinds[i % 5] }, path: std.path.OsPath.from_str("/r/$i"), label: "$i",
+            careful: i % 6 == 3, inside: if i >= 4 && i % 3 == 0 { .Some(i % 4) } else { .None } })
+    }
+    let _ = b.add(move first)
+    let waiting: Vec<u64> = []
+    let codes: Vec<u32> = [' ', 'x', 'a', 's', '1', '2', '6', '7', 'y', 'n', 'j', 'k', 'g', terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_TAB]
+    for step in 0..200u64 {
+        p.clock += t.pick(1500) * 1_000_000
+        let what = t.pick(10)
+        if what < 5 { key(mut p, codes[t.pick(codes.len())]) }
+        else if what == 5 { let _ = p.update(Msg.Toggle { id: t.pick(30) }) }
+        else if what == 6 { b.sizes.push(SizeNow { id: t.pick(30), bytes: t.pick(100), newest_ns: 1, done: t.pick(2) == 0 }) }
+        else if what == 7 && !waiting.is_empty() {
+            let id = waiting[waiting.len() - 1]
+            waiting.truncate(waiting.len() - 1)
+            let how = t.pick(3)
+            b.results.push((id, if how == 0 { Outcome.Cleaned } else if how == 1 { Outcome.Skipped } else { Outcome.Failed { why: "no" } }))
+        }
+        else if what == 9 && t.pick(3) == 0 {
+            // It turned out to be gone, or inside a worktree. The latter only for what is not a worktree itself.
+            if t.pick(2) == 0 { b.gone.push(t.pick(30)) } else { b.nested.push((4 + t.pick(26), t.pick(4))) }
+        }
+        else if what == 8 && step % 20 == 0 { let _ = b.add([Item { kind: .Cache, path: std.path.OsPath.from_str("/n"), bytes: t.pick(100), known: .Before }]) }
+        else { let _ = p.take(mut b) }
+        for id in p.queue { waiting.push(id) }
+        p.queue.clear()
+        let (tabs, chosen, careful, failed) = recount(p)
+        for n in 0..TAB_COUNT { assert p.tabs[n] == tabs[n] }
+        assert p.chosen == chosen && p.chosen_careful == careful && p.failed == failed
+        assert p.careful_labels().len() == careful && p.busy == waiting.len() + b.results.len()
+    }
+}
+
+test "a value glides to its new place and then rests" {
+    let g = Glide {}
+    g.aim(100, 5)
+    assert g.at(5) == 100 && !g.is_moving(5)
+    g.aim(200, 1000)
+    assert g.at(1000) == 100 && g.is_moving(1000)
+    let halfway = g.at(1000 + GLIDE_NS / 2)
+    assert halfway > 150 && halfway < 200
+    // A new goal on the way starts from where it is.
+    g.aim(0, 1000 + GLIDE_NS / 2)
+    assert g.at(1000 + GLIDE_NS / 2) == halfway
+    let end = 1000 + GLIDE_NS * 2
+    assert g.at(end) == 0 && !g.is_moving(end)
+}
+
+test "the screen only asks for a next frame while something moves" {
+    let p = sample()
+    let app = tui.TestApp.new<Msg>(110, 40)
+    app.draw { mut v => p.draw(mut v) }
+    assert !p.moving
+    key(mut p, ' ')
+    app.draw { mut v => p.draw(mut v) }
+    assert p.moving
+    p.clock += GLIDE_NS
+    app.draw { mut v => p.draw(mut v) }
+    assert !p.moving
+    // What was cleaned up lights up for a moment.
+    key(mut p, terminal.KEY_ENTER)
+    key(mut p, 'y')
+    let b = Board { phase: .Done }
+    b.results.push((0, .Cleaned))
+    let _ = p.take(mut b)
+    p.clock += GLIDE_NS
+    app.draw { mut v => p.draw(mut v) }
+    assert p.moving && p.lit.len() == 1
+    p.clock += SETTLE_NS
+    app.draw { mut v => p.draw(mut v) }
+    assert !p.moving && p.lit.is_empty()
+}
+
+priv fn wheel(mut p: Picker, down: bool) -> tui.Action {
+    p.on_event(terminal.Event.Mouse { kind: if down { terminal.MOUSE_SCROLL_DOWN } else { terminal.MOUSE_SCROLL_UP }, button: 0, col: 0, row: 0, mods: 0 })
+}
+
+test "the wheel scrolls the list and takes the cursor along" {
+    let p = Picker.new("test", 0, 0)
+    let b = Board { phase: .Done }
+    let item = Item { kind: .Deps, path: std.path.OsPath.from_str("/r"), label: "x", bytes: 9, known: .Fully }
+    let _ = b.add([item.clone() for _ in 0..20u64])
+    let _ = p.take(mut b)
+    p.page = 5
+    let _ = wheel(mut p, true)
+    assert p.table.offset == 3 && p.table.selected == 3
+    for _ in 0..9u64 { let _ = wheel(mut p, true) }
+    assert p.table.offset == 15 && p.table.selected == 15
+    let _ = wheel(mut p, false)
+    assert p.table.offset == 12 && p.table.selected == 15
+    p.asking = true
+    assert wheel(mut p, false) is .None
+}
