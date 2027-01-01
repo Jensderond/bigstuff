@@ -1,0 +1,78 @@
+/// Offers to run the command that somebody meant when an option has a typo, such as `--updatw`.
+namespace bigstuff
+
+/// `args` with every mistyped option replaced by the one it looks like, or `None` when that does not
+/// give a command that works.
+pub fn meant(args: [str]) -> Option<Vec<str>> {
+    let fixed = args.to_vec()
+    // Every round fixes one option, so there are never more rounds than arguments.
+    for _ in args {
+        match (try cli.parse<Args>(fixed.clone())) {
+            .Ok(_) => return .Some(fixed),
+            .Err(cli.Usage { code, kind, .. }) => {
+                // `--help` and `--version` arrive here too, and work.
+                if code == 0 { return .Some(fixed) }
+                let .Error { err: .UnknownFlag { flag, suggestion: .Some(name), .. } } = kind else { return .None }
+                if !replace_option(mut fixed, flag, name) { return .None }
+            }
+        }
+    }
+    if works(fixed) { .Some(fixed) } else { .None }
+}
+
+/// Whether these arguments are fine, which includes asking for help.
+priv fn works(args: Vec<str>) -> bool {
+    match (try cli.parse<Args>(args.clone())) { .Ok(_) => true, .Err(u) => u.code == 0 }
+}
+
+/// Puts `name` in the place of `flag`, and keeps the value in `--flag=value`. Returns whether it was there.
+priv fn replace_option(mut args: Vec<str>, flag: str, name: str) -> bool {
+    for i in 0..args.len() {
+        let arg = args[i].clone()
+        if arg == "--" { return false }
+        if arg == flag || arg.starts_with("$flag=") {
+            args[i] = "$name${arg[flag.len()..arg.len()]}"
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a shell reads `word` as it is, without quotes.
+priv fn is_plain(word: str) -> bool {
+    let bytes: [u8] = word
+    for c in bytes {
+        let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !is_letter && !(c >= '0' && c <= '9') && !"-_=./".contains(std.text.from_utf8_lossy([c])) { return false }
+    }
+    word.len() > 0
+}
+
+/// Asks whether to run `args` instead. Only Enter and yes count as a yes; the end of the input does not.
+priv fn wants(args: [str]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let words: Vec<str> = ["bigstuff"]
+    for a in args { words.push(if is_plain(a) { a.clone() } else { std.os.shell_quote(a) }) }
+    std.sys.Stdio.write_err_bytes("Did you mean: ${terminal.sanitize(std.text.join(words, " "))}\nRun it? [Y/n] ")?
+    let typed = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut typed)? == 0 {
+        std.sys.Stdio.eprintln("")
+        return false
+    }
+    let answer = std.text.ascii_lower_str(std.text.from_utf8_lossy(typed.view_of()).trim())
+    answer == "" || answer == "y" || answer == "yes"
+}
+
+/// Reads the arguments. With a typo in them, somebody at a terminal gets to choose the command they
+/// meant; a script gets the error, as does whoever says no.
+pub fn parse_or_ask(args: Vec<str>) -> Args needs { std.sys.Stdio } fails { cli.Usage, std.sys.IoError } {
+    match (try cli.parse<Args>(args.clone())) {
+        .Ok(parsed) => parsed,
+        .Err(u) => {
+            let asks = u.code != 0 && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+            if !asks { fail u }
+            let .Some(better) = meant(args) else { fail u }
+            if !wants(better)? { fail u }
+            cli.parse<Args>(better)?
+        }
+    }
+}

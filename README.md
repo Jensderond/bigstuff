@@ -79,6 +79,9 @@ These options change what you see:
 | `-l`, `--list`     | Print the list and exit, without deleting anything  |
 | `--update`         | Install the newest version                          |
 
+When you mistype an option, such as `--updatw`, Bigstuff asks if you want to run
+the command you meant. A script just gets the error.
+
 ### What it finds
 
 A name alone is not enough. A folder counts only when the project file that

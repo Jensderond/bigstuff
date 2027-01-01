@@ -1,0 +1,50 @@
+namespace bigstuff
+
+test "a mistyped option becomes the one it looks like" {
+    assert meant(["--updatw"]) == .Some(["--update"].to_vec())
+    assert meant(["--hepl"]) == .Some(["--help"].to_vec())
+    assert meant(["--siz=5", "/tmp"]) == .Some(["--size=5", "/tmp"].to_vec())
+    assert meant(["--siz", "5", "--lisst", "--projcts"]) == .Some(["--size", "5", "--list", "--projects"].to_vec())
+}
+
+test "nothing is offered without a command that works" {
+    assert meant(["--zzzz"]) is .None
+    assert meant(["--updatw", "--zzzz"]) is .None
+    assert meant(["--updatw=1"]) is .None
+    assert meant(["--siz", "abc"]) is .None
+    // The hidden option is not for people.
+    assert meant(["--update-quitly"]) is .None
+}
+
+test "only what a shell would split is quoted" {
+    for word in ["--size=5", "~", "a b", "", "../My_App", "$(x)", "é"] {
+        assert is_plain(word) == (word == "--size=5" || word == "../My_App")
+    }
+}
+
+/// Whether `--updatw` ends up as `--update` when somebody types `answer`, and what they saw.
+priv fn asked(answer: str, tty: bool) -> (bool, str) fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(tty)
+        std.sys.Stdio.Capture.feed_text(answer)
+        let parsed = (try parse_or_ask(["--updatw"])).ok()
+        let updates = if parsed is .Some(args) { args.update } else { false }
+        (updates, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "only Enter and yes run the other command" {
+    for answer in ["\n", "y\n", "Y\n", "yes\n"] {
+        let (updates, seen) = asked(answer, true)?
+        assert updates && seen == "Did you mean: bigstuff --update\nRun it? [Y/n] "
+    }
+    for answer in ["n\n", "no\n", "what\n", ""] {
+        let (updates, _) = asked(answer, true)?
+        assert !updates
+    }
+}
+
+test "a script is never asked" {
+    let (updates, seen) = asked("y\n", false)?
+    assert !updates && seen == ""
+}

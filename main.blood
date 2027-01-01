@@ -268,7 +268,7 @@ pub fn main() -> u8 {
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, walk.DarwinBulkSys,
     } {
         try {
-            run(cli.parse<Args>(std.os.args())?)?
+            run(parse_or_ask(std.os.args())?)?
         } catch {
             std.sys.IoError { kind: .BrokenPipe, .. } => 0,
             std.sys.IoError { kind, path } => {
