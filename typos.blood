@@ -1,0 +1,129 @@
+/// Offers to run the command that somebody meant when an option has a mistake, such as `--updatw`,
+/// `-list` or `update`.
+namespace bigstuff
+
+/// `args` with every mistyped option replaced by the one that was meant, or `None` when that does not
+/// give a command that works. Without a mistake they come back as they are.
+pub fn meant(args: [str]) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let fixed = args.to_vec()
+    // Every round fixes one argument, and the last one finds that all of them are fine.
+    for _ in 0..args.len() + 1 {
+        match (try cli.parse<Args>(fixed.clone())) {
+            .Ok(parsed) => {
+                // A folder that does not exist can be an option without its dashes.
+                let looks = if parsed.dir is .Some(dir) { !parsed.update && !is_folder(dir) } else { false }
+                if !looks || !respell_one(mut fixed) { return .Some(fixed) }
+            }
+            .Err(cli.Usage { code, kind, .. }) => {
+                // `--help` and `--version` arrive here too, and work.
+                if code == 0 { return .Some(fixed) }
+                if respell_one(mut fixed) { continue }
+                let .Error { err: .UnknownFlag { flag, suggestion: .Some(name), .. } } = kind else { return .None }
+                if !replace_option(mut fixed, flag, name) { return .None }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether `spelling`, such as `--list` or `-l`, is an option that people can use.
+priv fn is_option(spelling: str) -> bool {
+    match spelling {
+        // The library adds these four by itself.
+        "--help" | "--version" | "-h" | "-V" => true,
+        "--update-quietly" => false,
+        _ => cli.Spec.find_option(cli.describe<Args>("bigstuff"), cli.ROOT_CMD, spelling) is .Some(_),
+    }
+}
+
+/// `arg` written the way the option is: `--list` for `-list`, `--LIST` and `list`, and `-l` for `-L`.
+/// `None` when it is no option, or already right.
+pub fn respelled(arg: str) -> Option<str> {
+    let end = arg.find("=") ?? arg.len()
+    let value = arg[end..arg.len()].clone()
+    let typed = arg[0..end].clone()
+    if !typed.starts_with("-") {
+        // Capitals make it a folder, such as `Projects`.
+        return if is_option("--$typed") { .Some("--$arg") } else { .None }
+    }
+    let lower = std.text.ascii_lower_str(typed)
+    let long = if lower.starts_with("--") { lower } else { "-$lower" }
+    if is_option(long) { return if long == typed { .None } else { .Some("$long$value") } }
+    if typed.starts_with("--") || value.len() > 0 { return .None }
+    // One or more short options, such as `-L` or `-LP`.
+    let short = "-"
+    for i in 1..typed.len() {
+        let letter = std.text.from_utf8_lossy(typed[i..i + 1])
+        let small = std.text.ascii_lower_str(letter)
+        if is_option("-$letter") { short.push(letter) }
+        else if is_option("-$small") { short.push(small) }
+        else if letter == "v" { short.push("V") }
+        else { return .None }
+    }
+    if short == typed { .None } else { .Some(short) }
+}
+
+/// Writes the first argument that needs it the way the option is. Returns whether there was one.
+priv fn respell_one(mut args: Vec<str>) -> bool needs { std.sys.Fs } {
+    for i in 0..args.len() {
+        let arg = args[i].clone()
+        if arg == "--" { return false }
+        let .Some(better) = respelled(arg) else { continue }
+        if !arg.starts_with("-") && is_folder(arg) { continue }
+        args[i] = better
+        return true
+    }
+    false
+}
+
+/// Puts `name` in the place of `flag`, and keeps the value in `--flag=value`. Returns whether it was there.
+priv fn replace_option(mut args: Vec<str>, flag: str, name: str) -> bool {
+    for i in 0..args.len() {
+        let arg = args[i].clone()
+        if arg == "--" { return false }
+        if arg == flag || arg.starts_with("$flag=") {
+            args[i] = "$name${arg[flag.len()..arg.len()]}"
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a shell reads `word` as it is, without quotes.
+priv fn is_plain(word: str) -> bool {
+    let bytes: [u8] = word
+    for c in bytes {
+        let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !is_letter && !(c >= '0' && c <= '9') && !"-_=./".contains(std.text.from_utf8_lossy([c])) { return false }
+    }
+    word.len() > 0
+}
+
+/// Asks whether to run `args` instead. Only Enter and yes count as a yes; the end of the input does not.
+priv fn wants(args: [str]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let words: Vec<str> = ["bigstuff"]
+    for a in args { words.push(if is_plain(a) { a.clone() } else { std.os.shell_quote(a) }) }
+    std.sys.Stdio.write_err_bytes("Did you mean: ${terminal.sanitize(std.text.join(words, " "))}\nRun it? [Y/n] ")?
+    let typed = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut typed)? == 0 {
+        std.sys.Stdio.eprintln("")
+        return false
+    }
+    let answer = std.text.ascii_lower_str(std.text.from_utf8_lossy(typed.view_of()).trim())
+    answer == "" || answer == "y" || answer == "yes"
+}
+
+/// Reads the arguments. With a mistake in them, somebody at a terminal gets to choose the command they
+/// meant; a script gets the error, as does whoever says no.
+pub fn parse_or_ask(args: Vec<str>) -> Args needs { std.sys.Fs, std.sys.Stdio } fails { cli.Usage, std.sys.IoError } {
+    if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2) {
+        if meant(args) is .Some(better) {
+            if better != args && wants(better)? { return cli.parse<Args>(better)? }
+        }
+    }
+    cli.parse<Args>(args)?
+}

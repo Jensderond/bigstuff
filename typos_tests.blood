@@ -1,0 +1,82 @@
+namespace bigstuff
+
+/// What is offered in a place with only the folders `build` and `list`.
+priv fn offered(args: [str]) -> Option<Vec<str>> fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.make_dir_all("list")?
+        meant(args)
+    }
+}
+
+test "a mistyped option becomes the one it looks like" {
+    assert offered(["--updatw"])? == .Some(["--update"].to_vec())
+    assert offered(["--hepl"])? == .Some(["--help"].to_vec())
+    assert offered(["--siz=5", "/tmp"])? == .Some(["--size=5", "/tmp"].to_vec())
+    assert offered(["--siz", "5", "--lisst", "--projcts"])? == .Some(["--size", "5", "--list", "--projects"].to_vec())
+}
+
+test "nothing is offered without a command that works" {
+    assert offered(["--zzzz"])? is .None
+    assert offered(["--updatw", "--zzzz"])? is .None
+    assert offered(["--updatw=1"])? is .None
+    assert offered(["--siz", "abc"])? is .None
+    // The hidden option is not for people.
+    assert offered(["--update-quitly"])? is .None
+}
+
+test "missing dashes and capitals are put right" {
+    for (typed, right) in [
+        ("update", "--update"), ("-update", "--update"), ("-list", "--list"), ("--LIST", "--list"), ("-Projects", "--projects"),
+        ("-help", "--help"), ("version", "--version"), ("-L", "-l"), ("-LP", "-lp"), ("-lP", "-lp"), ("-v", "-V"),
+    ] {
+        assert offered([typed.clone()])? == .Some([right.clone()].to_vec())
+    }
+    assert offered(["size", "5", "projects", "build"])? == .Some(["--size", "5", "--projects", "build"].to_vec())
+    assert offered(["-size", "5"])? == .Some(["--size", "5"].to_vec())
+    assert offered(["-SIZE=5", "-L"])? == .Some(["--size=5", "-l"].to_vec())
+    assert offered(["-S", "5", "--updatw"])? == .Some(["-s", "5", "--update"].to_vec())
+}
+
+test "a folder stays a folder" {
+    // `list` exists here. The others do not, but are no option or come after `--`.
+    for args in [["list"].to_vec(), ["Projects"].to_vec(), ["nowhere"].to_vec(), ["--", "update"].to_vec(), ["./update"].to_vec(), ["update-quietly"].to_vec()] {
+        assert offered(args)? == .Some(args.clone())
+    }
+    let nothing: Vec<str> = []
+    assert offered(nothing)? == .Some(nothing.clone())
+    assert offered(["--lisst", "list"])? == .Some(["--list", "list"].to_vec())
+}
+
+test "only what a shell would split is quoted" {
+    for word in ["--size=5", "~", "a b", "", "../My_App", "$(x)", "é"] {
+        assert is_plain(word) == (word == "--size=5" || word == "../My_App")
+    }
+}
+
+/// Whether `--updatw` ends up as `--update` when somebody types `answer`, and what they saw.
+priv fn asked(answer: str, tty: bool) -> (bool, str) fails { std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(tty)
+        std.sys.Stdio.Capture.feed_text(answer)
+        let parsed = (try parse_or_ask(["--updatw"])).ok()
+        let updates = if parsed is .Some(args) { args.update } else { false }
+        (updates, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "only Enter and yes run the other command" {
+    for answer in ["\n", "y\n", "Y\n", "yes\n"] {
+        let (updates, seen) = asked(answer, true)?
+        assert updates && seen == "Did you mean: bigstuff --update\nRun it? [Y/n] "
+    }
+    for answer in ["n\n", "no\n", "what\n", ""] {
+        let (updates, _) = asked(answer, true)?
+        assert !updates
+    }
+}
+
+test "a script is never asked" {
+    let (updates, seen) = asked("y\n", false)?
+    assert !updates && seen == ""
+}
