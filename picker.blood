@@ -52,6 +52,11 @@ pub struct Picker {
     pub tab: u64 = 0,
     pub oldest_first: bool = false,
     pub asking: bool = false,
+    /// The rows and the cursor from before the question, which shows only what goes.
+    pub back: Vec<u64> = [],
+    pub back_table: tui.kit.TableState = tui.kit.TableState.new(),
+    /// The user wanted to clean up without anything marked, and is told so until the next key or tap.
+    pub empty_handed: bool = false,
     /// Ids to clean up that nobody has picked up yet, and how many are not finished.
     pub queue: Vec<u64> = [],
     pub busy: u64 = 0,
@@ -65,6 +70,7 @@ pub struct Picker {
     pub disk: Disk = Disk {},
     pub kept: str = "",
     pub docker: str = "",
+    pub docker_busy: bool = false,
     pub notice: str = "",
     pub look: Look = .Night,
     /// The time, set before every call, when the user last did something, and when rows last moved.
@@ -224,13 +230,16 @@ pub fn Picker.take(mut p: Picker, mut b: Board) -> bool {
     p.disk = b.disk
     p.kept = b.kept.clone()
     p.docker = b.docker.clone()
+    p.docker_busy = b.docker_busy
     p.notice = b.notice.clone()
     let resting = if p.touched is .Some(at) { p.clock.saturating_sub(at) >= REST_NS } else { true }
-    let due = p.items.len() > first || p.clock.saturating_sub(p.sorted) >= RESORT_NS || p.phase is .Done
+    let due = p.items.len() > first || p.clock.saturating_sub(p.sorted) >= RESORT_NS || p.phase is .Waiting | .Done
     if resting && due && !p.asking { if p.stale { p.resort() } } else {
         // Someone is choosing: what is new goes to the end, and nothing moves.
-        for id in first..p.items.len() { if (p.tab == 0 || tab_of(p.items[id].kind) == p.tab) && p.shows(id) { p.rows.push(id) } }
+        let fresh = [id for id in first..p.items.len() if (p.tab == 0 || tab_of(p.items[id].kind) == p.tab) && p.shows(id)]
+        for id in fresh { if p.asking { p.back.push(id) } else { p.rows.push(id) } }
     }
+    if p.asking { p.ask_again() }
     p.find_most()
     p.leaving && p.busy == 0
 }
@@ -288,12 +297,52 @@ priv fn Picker.resort(mut p: Picker) {
 
 priv fn Picker.fill_rows(mut p: Picker) {
     p.rows = [i for i in 0..p.items.len() if (p.tab == 0 || tab_of(p.items[i].kind) == p.tab) && p.shows(i)]
+    p.sort_rows(p.in_batch.clone())
+}
+
+/// Sorts the rows by size or age, after those in `first`.
+priv fn Picker.sort_rows(mut p: Picker, first: Vec<bool>) {
     // What has no date goes to the end of the oldest first.
     let keys: Vec<i64> = if p.oldest_first { [if item.newest_ns > 0 { item.newest_ns } else { std.i64.MAX } for item in p.items] }
         else { [-(item.bytes.to_i64()) for item in p.items] }
-    let first = p.in_batch.clone()
     p.rows.sort_by { a, b => std.Ord.cmp((!first[a], keys[a], a), (!first[b], keys[b], b)) }
     p.find_most()
+}
+
+/// Whether the question has to show an item: it is marked, and does not just go along with its worktree.
+/// What cannot be made again is always worth a row.
+priv fn Picker.is_asked(p: Picker, id: u64) -> bool {
+    p.marked[id] && p.states[id] is .Idle && (p.items[id].careful || !p.goes_along(id))
+}
+
+/// Asks whether the marked items may go, with only those in the list, of all tabs. What cannot be made
+/// again comes first.
+priv fn Picker.ask(mut p: Picker) {
+    p.asking = true
+    p.back = std.mem.take(mut p.rows)
+    p.back_table = p.table
+    p.rows = [i for i in 0..p.items.len() if p.is_asked(i)]
+    p.sort_rows([item.careful for item in p.items])
+    p.table = tui.kit.TableState.new()
+}
+
+/// Keeps the question true when there is news about what it shows, without putting the rows in another order.
+priv fn Picker.ask_again(mut p: Picker) {
+    if p.total().0 == 0 { p.cancel(); return }
+    let rows = [id for id in p.rows if p.is_asked(id)]
+    let shown = Vec.filled<bool>(p.items.len(), false)
+    for id in rows { shown[id] = true }
+    for id in 0..shown.len() { if !shown[id] && p.is_asked(id) { rows.push(id) } }
+    p.rows = rows
+}
+
+/// Takes the question away, and puts the list back as it was.
+priv fn Picker.cancel(mut p: Picker) {
+    p.asking = false
+    p.rows = std.mem.take(mut p.back)
+    p.table = p.back_table
+    p.find_most()
+    p.taps_from = p.clock + TAP_NS
 }
 
 priv fn Picker.find_most(mut p: Picker) {
@@ -346,6 +395,7 @@ priv fn Picker.toggle_all(mut p: Picker) {
 /// Queues the marked items, and shows them on top. What is inside a marked worktree goes along with that.
 priv fn Picker.begin(mut p: Picker) {
     p.asking = false
+    p.back.clear()
     if p.busy == 0 { p.clear_batch() }
     for i in 0..p.items.len() {
         if !p.marked[i] || !(p.states[i] is .Idle) { continue }
@@ -372,12 +422,13 @@ pub fn Picker.update(mut p: Picker, msg: Msg) -> tui.Action {
         .Toggle { id } => {
             if p.asking || p.clock < p.taps_from { return .None }
             p.touched = .Some(p.clock)
+            p.empty_handed = false
             if p.rows.find_index({ r => r == id }) is .Some(at) { p.table.select(at, p.rows.len(), p.page) }
             p.toggle(id)
         }
         .Press { code } => return p.press(code),
         .Accept => p.begin(),
-        .Cancel => p.asking = false,
+        .Cancel => p.cancel(),
     }
     .Redraw
 }
@@ -390,8 +441,9 @@ pub fn Picker.on_event(mut p: Picker, ev: terminal.Event) -> tui.Action {
     let terminal.Event.Key { code, mods, kind, .. } = ev else {
         let .Mouse { kind, .. } = ev else { return .None }
         let down = kind == terminal.MOUSE_SCROLL_DOWN
-        if !down && kind != terminal.MOUSE_SCROLL_UP || p.asking { return .None }
+        if !down && kind != terminal.MOUSE_SCROLL_UP { return .None }
         p.touched = .Some(p.clock)
+        p.empty_handed = false
         p.scroll(p.wheel, down)
         return .Redraw
     }
@@ -403,10 +455,8 @@ pub fn Picker.on_event(mut p: Picker, ev: terminal.Event) -> tui.Action {
 priv fn Picker.press(mut p: Picker, code: u32) -> tui.Action {
     if p.asking {
         if code == 'y' { p.begin(); return .Redraw }
-        if code == 'n' || code == 'q' || code == terminal.KEY_ESCAPE { p.asking = false; return .Redraw }
-        return .None
+        if code == 'n' || code == 'q' || code == terminal.KEY_ESCAPE { p.cancel(); return .Redraw }
     }
-    p.touched = .Some(p.clock)
     let n = p.rows.len()
     let step: i64 = if code == terminal.KEY_UP || code == 'k' { -1 }
         else if code == terminal.KEY_DOWN || code == 'j' { 1 }
@@ -415,6 +465,15 @@ priv fn Picker.press(mut p: Picker, code: u32) -> tui.Action {
         else if code == terminal.KEY_HOME || code == 'g' { -n.to_i64() }
         else if code == terminal.KEY_END || code == 'G' { n.to_i64() }
         else { 0 }
+    if p.asking {
+        // There is no cursor here, as there is nothing to choose: the list only scrolls.
+        if step == 0 { return .None }
+        p.scroll((if step > 0 { step } else { -step }).to_u64(), step > 0)
+        return .Redraw
+    }
+    p.touched = .Some(p.clock)
+    let was_empty_handed = p.empty_handed
+    p.empty_handed = false
     if step != 0 {
         let _ = p.table.move_by(step, n, p.page)
         return .Redraw
@@ -430,7 +489,7 @@ priv fn Picker.press(mut p: Picker, code: u32) -> tui.Action {
     else if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT { p.tab = (p.tab + 1) % TAB_COUNT; p.refresh() }
     else if code == terminal.KEY_LEFT { p.tab = (p.tab + TAB_COUNT - 1) % TAB_COUNT; p.refresh() }
     else if code >= '1' && code < '1' + TAB_COUNT.to_u32() { p.tab = (code - '1').to_u64(); p.refresh() }
-    else if code == terminal.KEY_ENTER || code == 'd' { p.asking = p.total().0 > 0 }
-    else { return .None }
+    else if code == terminal.KEY_ENTER || code == 'd' { if p.total().0 > 0 { p.ask() } else { p.empty_handed = true } }
+    else if !was_empty_handed { return .None }
     .Redraw
 }

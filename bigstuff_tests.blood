@@ -729,7 +729,7 @@ test "quiet folders are remembered" {
 }
 
 test "all news gets to the screen, once" {
-    let b = Board { phase: .Measuring, kept: "k", docker: "d", notice: "n", unreadable: 3, disk: Disk { total: 9, free: 4 } }
+    let b = Board { phase: .Measuring, kept: "k", docker: "d", docker_busy: true, notice: "n", unreadable: 3, disk: Disk { total: 9, free: 4 } }
     let _ = b.add([Item { kind: .Deps, path: std.path.OsPath.from_str("/r") }])
     b.gone = [0]
     b.nested = [(0, 1)]
@@ -742,7 +742,7 @@ test "all news gets to the screen, once" {
     let second = b.take_news()
     assert second.fresh.is_empty() && second.gone.is_empty() && second.nested.is_empty() && second.warned.is_empty() && second.cleared.is_empty() && second.sizes.is_empty() && second.results.is_empty()
     // What is not a piece of news stays, and so does the count that gives new items their ids.
-    assert second.count == 1 && second.phase is .Measuring && second.kept == "k" && second.docker == "d" && second.notice == "n" && second.unreadable == 3 && second.disk.free == 4
+    assert second.count == 1 && second.phase is .Measuring && second.kept == "k" && second.docker == "d" && second.docker_busy && second.notice == "n" && second.unreadable == 3 && second.disk.free == 4
 }
 
 test "news about items that are on the screen already" {
@@ -835,6 +835,109 @@ test "nothing is cleaned up without a yes" {
     assert p.queue.is_empty()
     key(mut p, 'y')
     assert p.queue == [0] && p.busy == 1 && !p.asking && p.marked == [false, false, false, false]
+}
+
+test "the question lists what goes, and nothing else" {
+    let p = sample()
+    key(mut p, ' ')
+    key(mut p, 'x')
+    p.table.select(3, 4, 10)
+    key(mut p, ' ')
+    key(mut p, '5')
+    assert p.rows == [2]
+    key(mut p, terminal.KEY_ENTER)
+    // From all tabs, and first what cannot be made again.
+    assert p.asking && p.rows == [3, 0, 1]
+    for (cols, rows) in [(48u16, 30u16), (48, 14), (110, 40)] {
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        app.draw { mut v => p.draw(mut v) }
+        assert app.contains("◆") && app.contains("volume x-mariadb") && app.contains("database of x") && app.contains("a/node_modules")
+        assert !app.contains("c.log")
+    }
+    // Nothing in it can be changed.
+    assert p.update(Msg.Toggle { id: 0 }) is .None && key(mut p, ' ') is .None && p.total().0 == 3
+    key(mut p, terminal.KEY_ESCAPE)
+    assert !p.asking && p.rows == [2] && p.tab == 4 && p.total().0 == 3
+    // A second tap on "Cancel" was not meant for the list that came back.
+    assert p.update(Msg.Toggle { id: 2 }) is .None
+}
+
+test "the question stays true while there is news" {
+    let p = sample()
+    key(mut p, ' ')
+    key(mut p, ' ')
+    key(mut p, terminal.KEY_ENTER)
+    assert p.rows == [0, 1]
+    let b = Board { phase: .Done, count: 4 }
+    let _ = b.add([Item { kind: .Cache, path: std.path.OsPath.from_str("/c"), label: "c", bytes: 900 * 1_048_576, known: .Fully }])
+    b.gone = [0]
+    let _ = p.take(mut b)
+    assert p.asking && p.rows == [1] && p.total().0 == 1
+    // What was found in the meantime is in the list after the question.
+    key(mut p, 'n')
+    assert p.rows == [0, 1, 2, 3, 4]
+    key(mut p, terminal.KEY_ENTER)
+    // Without anything left there is no question.
+    b.warned = [(1, "not in git, maybe your own")]
+    let _ = p.take(mut b)
+    assert !p.asking && p.total().0 == 0 && p.queue.is_empty()
+}
+
+test "several things that cannot be made again are counted, not cut off" {
+    let p = sample()
+    p.items[0].careful = true
+    for id in [0u64, 3] { let _ = p.update(Msg.Toggle { id }) }
+    p.chosen_careful = 2
+    key(mut p, terminal.KEY_ENTER)
+    assert p.rows == [0, 3]
+    let app = tui.TestApp.new<Msg>(40, 30)
+    app.draw { mut v => p.draw(mut v) }
+    assert app.contains("No way back for the 2 marked ◆")
+}
+
+test "cleaning up with nothing selected says why not" {
+    for (cols, rows) in [(40u16, 14u16), (48, 30), (110, 40)] {
+        let p = sample()
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        tap(mut app, mut p, "enter clean")
+        assert !p.asking && app.contains("Nothing selected.") && app.contains("enter clean")
+        tap(mut app, mut p, "b/target")
+        assert p.marked[1] && !app.contains("Nothing selected.")
+    }
+}
+
+test "the selection is part of all there is, in every tab" {
+    let p = sample()
+    for (cols, rows) in [(48u16, 30u16), (110, 40)] {
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        key(mut p, '5')
+        app.draw { mut v => p.draw(mut v) }
+        assert app.contains("1 item")
+        let _ = p.update(Msg.Toggle { id: 0 })
+        app.draw { mut v => p.draw(mut v) }
+        assert app.contains("1 selected") && app.contains("of 4 items, 650M")
+        let _ = p.update(Msg.Toggle { id: 0 })
+    }
+}
+
+test "Docker is not called empty before it answers" {
+    let p = sample()
+    let b = Board { phase: .Waiting, count: 4, docker_busy: true, gone: [3] }
+    let _ = p.take(mut b)
+    key(mut p, '7')
+    for (cols, rows) in [(48u16, 30u16), (110, 40)] {
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        app.draw { mut v => p.draw(mut v) }
+        assert app.contains("waiting for Docker…") && app.contains("Asking Docker what it keeps…")
+        assert !app.contains("Nothing here.") && !app.contains("0 items")
+    }
+    b.docker_busy = false
+    b.phase = .Done
+    b.docker = "Docker is not running."
+    let _ = p.take(mut b)
+    let app = tui.TestApp.new<Msg>(48, 30)
+    app.draw { mut v => p.draw(mut v) }
+    assert app.contains("Nothing here.") && app.contains("Docker is not running.") && !app.contains("waiting")
 }
 
 test "cleaning up goes on while the list is open" {
@@ -1090,6 +1193,8 @@ test "the running totals stay equal to a full count" (seed: u64, mut t: std.Tape
         else { let _ = p.take(mut b) }
         for id in p.queue { waiting.push(id) }
         p.queue.clear()
+        // The question is never about nothing, and shows at least everything that it counts.
+        if p.asking { assert p.chosen.count > 0 && p.rows.len() >= p.chosen.count && p.rows.len() <= p.chosen.count + p.chosen_careful }
         let (tabs, chosen, careful, failed) = recount(p)
         for n in 0..TAB_COUNT { assert p.tabs[n] == tabs[n] }
         assert p.chosen == chosen && p.chosen_careful == careful && p.failed == failed
@@ -1154,6 +1259,18 @@ test "the wheel scrolls the list and takes the cursor along" {
     assert p.table.offset == 15 && p.table.selected == 15
     let _ = wheel(mut p, false)
     assert p.table.offset == 12 && p.table.selected == 15
-    p.asking = true
-    assert wheel(mut p, false) is .None
+    // The question only lists what goes, and scrolls too.
+    key(mut p, 'a')
+    key(mut p, terminal.KEY_ENTER)
+    assert p.asking && p.table.offset == 0
+    let _ = wheel(mut p, true)
+    assert p.table.offset == 3
+    key(mut p, terminal.KEY_DOWN)
+    assert p.table.offset == 4
+    key(mut p, terminal.KEY_PAGE_UP)
+    assert p.table.offset == 0
+    key(mut p, 'G')
+    assert p.table.offset == 15
+    key(mut p, 'n')
+    assert p.table.offset == 12 && p.table.selected == 15
 }

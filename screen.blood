@@ -26,7 +26,7 @@ pub fn Picker.draw(mut p: Picker, mut v: tui.View<Msg>) {
     p.wheel = if wide { 3 } else { 2 }
     p.aim()
     let careful = if p.asking && p.chosen_careful > 0 { p.careful_labels() } else { [] }
-    let bottom: u64 = if p.asking && s.roomy { if careful.is_empty() { 6 } else { 7 } } else { 1 }
+    let bottom: u64 = if p.asking && s.roomy { if careful.is_empty() { 6 } else { 7 } } else if p.empty_handed { 2 } else { 1 }
     let top: u64 = if s.dash { 13 } else { (if s.roomy { 7 } else { 2 }) + (if wide { 1 } else { 0 }) }
     p.page = std.num.max(rows.saturating_sub(top + bottom) / (if wide { 1 } else { 2 }), 1)
     p.table.clamp(p.rows.len(), p.page)
@@ -51,7 +51,12 @@ pub fn Picker.draw(mut p: Picker, mut v: tui.View<Msg>) {
         }
         if wide { p.draw_titles(mut v, skin, s) }
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v => p.draw_list(mut v, skin, s) }
-        if p.asking { p.draw_question(mut v, skin, s, careful) } else { p.draw_hints(mut v, skin, s) }
+        if p.asking { p.draw_question(mut v, skin, s, careful) } else {
+            if p.empty_handed {
+                v.text(if wide { "Nothing selected. Press space or tap an item first." } else { "Nothing selected. Tap an item first." }, .{ height: .Fixed(1), bold: true, foreground: skin.ink })
+            }
+            p.draw_hints(mut v, skin, s)
+        }
     }
 }
 
@@ -85,6 +90,7 @@ priv fn Picker.draw_header(p: Picker, mut v: tui.View<Msg>, skin: Skin) {
         else if p.busy > 0 { "cleaning, ${p.busy} to go" }
         else if p.phase is .Searching { "searching…" }
         else if p.phase is .Measuring { "measuring…" }
+        else if p.phase is .Waiting { "waiting for Docker…" }
         else if p.notice.len() > 0 { p.notice.clone() }
         else { "bigstuff" }
     v.row(ONE_LINE) { mut v =>
@@ -93,17 +99,22 @@ priv fn Picker.draw_header(p: Picker, mut v: tui.View<Msg>, skin: Skin) {
     }
 }
 
+/// Whether nobody knows yet what `tab` holds, as Docker takes its time to answer.
+priv fn Picker.is_unknown(p: Picker, tab: u64) -> bool { p.docker_busy && tab == 6 && p.tab_total(tab).0 == 0 }
+
 /// The number that matters most, and two or three lines about it.
 priv fn Picker.draw_summary(p: Picker, mut v: tui.View<Msg>, skin: Skin, double: bool) {
     let (count, _) = p.total()
-    let (found, found_bytes) = p.tab_total(p.tab)
     let failed = p.failed
     let shows_freed = count == 0 && (p.busy > 0 || p.cleaned > 0)
-    let what = if count > 0 { "$count selected" } else if shows_freed { "cleaned up" } else { "found" }
+    // What is selected or cleaned up can be from any tab, so it is part of all there is.
+    let (found, found_bytes) = p.tab_total(if count > 0 || shows_freed { 0 } else { p.tab })
+    let unknown = count == 0 && !shows_freed && p.is_unknown(p.tab)
+    let what = if count > 0 { "$count selected" } else if shows_freed { "cleaned up" } else if unknown { "asking Docker…" } else { "found" }
     let items = "$found item${if found == 1 { "" } else { "s" }}"
-    let more = if failed > 0 { "$failed failed" } else if count > 0 || shows_freed { "of $items, ${short_size(found_bytes)}" } else { items }
+    let more = if failed > 0 { "$failed failed" } else if count > 0 || shows_freed { "of $items, ${short_size(found_bytes)}" } else if unknown { "" } else { items }
     let ink = if count > 0 || shows_freed { skin.accent } else { skin.ink }
-    let lines = big_figures(short_size(p.figure.at(p.clock)), double)
+    let lines = big_figures(if unknown { "" } else { short_size(p.figure.at(p.clock)) }, double)
     let more_ink = if failed > 0 { skin.accent } else { skin.soft }
     if double {
         for line in lines { v.text(line, .{ foreground: ink, height: .Fixed(1) }) }
@@ -154,16 +165,18 @@ priv fn Picker.draw_disk(p: Picker, mut v: tui.View<Msg>, skin: Skin, cols: u64)
 /// The tabs as meters: each kind with its share of what was found.
 priv fn Picker.draw_meters(p: Picker, mut v: tui.View<Msg>, skin: Skin, cols: u64) {
     for t in 0..TAB_COUNT {
-        let on = t == p.tab
+        // The question is about all tabs.
+        let on = t == p.tab && !p.asking
         let (count, bytes) = p.tab_total(t)
         let background = if on { skin.selected } else { ui.tokens.PackedColor.default() }
         let ink = if on { skin.selected_ink } else { skin.ink }
+        let unknown = p.is_unknown(t)
         v.row_keyed("tab$t", tui.Box { width: .Fill, height: .Fixed(1), gap: 1, background }) { mut v =>
             v.text("${t + 1}", .{ width: .Fixed(1), bold: true, foreground: if on && skin.look == .Paper { ink } else { skin.accent } })
             v.text(TABS[t], .{ width: .Fixed(12), bold: on, foreground: ink })
             draw_bar(mut v, skin, cols.saturating_sub(29), [(p.meters[t].at(p.clock), if on && skin.look == .Paper { ink } else { skin.accent })])
-            v.text("$count", .{ width: .Fixed(4), align: .End, foreground: if on { skin.selected_soft } else { skin.soft } })
-            v.text(short_size(bytes), .{ width: .Fixed(6), align: .End, bold: on, foreground: ink })
+            v.text(if unknown { "…" } else { "$count" }, .{ width: .Fixed(4), align: .End, foreground: if on { skin.selected_soft } else { skin.soft } })
+            v.text(if unknown { "…" } else { short_size(bytes) }, .{ width: .Fixed(6), align: .End, bold: on, foreground: ink })
         }
         v.on_click(Msg.Press { code: '1' + t.to_u32() })
     }
@@ -175,7 +188,7 @@ priv const SHORTEST_TABS: [str; 7] = ["All", "Dep", "Build", "Cache", "Log", "Tr
 priv fn Picker.draw_tabs(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape) {
     v.row(tui.Box { gap: if s.cols >= 46 { 2 } else { 1 }, ..ONE_LINE }) { mut v =>
         for t in 0..TAB_COUNT {
-            let on = t == p.tab
+            let on = t == p.tab && !p.asking
             let name = if s.wide { "${t + 1} ${TABS[t]}" } else if s.cols >= 46 { SHORT_TABS[t].clone() } else { SHORTEST_TABS[t].clone() }
             v.text(name, .{ foreground: if on { skin.accent } else { skin.soft }, bold: on, underline: on })
             v.on_click(Msg.Press { code: '1' + t.to_u32() })
@@ -201,16 +214,17 @@ priv fn Picker.draw_titles(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape
 
 priv fn Picker.draw_list(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape) {
     if p.rows.is_empty() {
-        v.text(if p.phase is .Searching { "Searching…" } else { "Nothing here." }, .{ foreground: skin.soft, height: .Fixed(1) })
+        let wait = p.docker_busy && (p.tab == 6 || p.tab == 0 && !(p.phase is .Searching))
+        v.text(if wait { "Asking Docker what it keeps…" } else if p.phase is .Searching { "Searching…" } else { "Nothing here." }, .{ foreground: skin.soft, height: .Fixed(1) })
     }
     let end = std.num.min(p.table.offset + p.page, p.rows.len())
     for row in p.table.offset..end {
         let id = p.rows[row]
-        if s.wide { p.draw_row(mut v, skin, s, id, row == p.table.selected) }
-        else { p.draw_tall_row(mut v, skin, id, row == p.table.selected) }
+        let here = row == p.table.selected && !p.asking
+        if s.wide { p.draw_row(mut v, skin, s, id, here) } else { p.draw_tall_row(mut v, skin, id, here) }
     }
     // Only where it is not in the way of the list.
-    let note = if p.tab == 5 { p.kept.clone() } else if p.tab == 6 { p.docker.clone() } else { "" }
+    let note = if p.asking { "" } else if p.tab == 5 { p.kept.clone() } else if p.tab == 6 { p.docker.clone() } else { "" }
     if note.len() > 0 && end == p.rows.len() {
         blank(mut v)
         v.text_untrusted(note, .{ width: .Fill, wrap: true, foreground: skin.soft })
@@ -327,7 +341,7 @@ priv fn Picker.draw_hints(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape)
     }
 }
 
-/// The question before anything is deleted. The bottom line stays empty with buttons, so that a second
+/// The question before anything is deleted, below a list of what that is. The bottom line stays empty with buttons, so that a second
 /// tap on "clean" does not hit one.
 priv fn Picker.draw_question(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape, careful: Vec<str>) {
     let (count, bytes) = p.total()
@@ -340,7 +354,9 @@ priv fn Picker.draw_question(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Sha
     }
     v.text("Clean up $count item${if count == 1 { "" } else { "s" }}, ${short_size(bytes)}?", .{ width: .Fill, height: .Fixed(1), bold: true, foreground: skin.ink })
     if !careful.is_empty() {
-        v.text_untrusted("No way back for ${std.text.join(careful, ", ")}", .{ width: .Fill, height: .Fixed(1), cut: .Right, bold: true, foreground: skin.accent })
+        // A few names would not fit on a phone. They are on top of the list.
+        let what = if careful.len() == 1 { careful[0].clone() } else { "the ${careful.len()} marked ◆" }
+        v.text_untrusted("No way back for $what", .{ width: .Fill, height: .Fixed(1), cut: .Right, bold: true, foreground: skin.accent })
     }
     v.text("Deleted for good, not moved to the Trash.", .{ width: .Fill, height: .Fixed(1), foreground: skin.soft })
     v.row(tui.Box { width: .Fill, height: .Fixed(3), gap: 1 }) { mut v =>

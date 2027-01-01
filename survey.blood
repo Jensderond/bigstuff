@@ -2,8 +2,9 @@
 /// screen reads from that whenever it gets a `Msg.Tick`.
 namespace bigstuff
 
+/// `Waiting` is when only Docker has not answered yet.
 @derive(Copy, Eq)
-pub enum Phase { Searching, Measuring, Done }
+pub enum Phase { Searching, Measuring, Waiting, Done }
 
 @derive(Copy)
 pub struct SizeNow { pub id: u64, pub bytes: u64, pub newest_ns: i64, pub done: bool }
@@ -34,6 +35,8 @@ pub struct Board {
     /// Which worktrees are not in the list, and why there is nothing from Docker.
     pub kept: str = "",
     pub docker: str = "",
+    /// Docker has not answered yet.
+    pub docker_busy: bool = false,
     /// About a new version of this program.
     pub notice: str = "",
     pub unreadable: u64 = 0,
@@ -50,7 +53,7 @@ pub fn Board.add(mut b: Board, move items: Vec<Item>) -> u64 {
 /// Everything new since the last time, so that the board is only locked for a moment.
 pub fn Board.take_news(mut b: Board) -> Board {
     let news = std.mem.replace(mut b, Board {
-        count: b.count, phase: b.phase, disk: b.disk, kept: b.kept.clone(), docker: b.docker.clone(), notice: b.notice.clone(), unreadable: b.unreadable,
+        count: b.count, phase: b.phase, disk: b.disk, kept: b.kept.clone(), docker: b.docker.clone(), docker_busy: b.docker_busy, notice: b.notice.clone(), unreadable: b.unreadable,
     })
     news
 }
@@ -85,10 +88,12 @@ pub fn survey(
     MacSys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, terminal.TermWakeSys, walk.DarwinBulkSys,
 } {
     let disk = read_disk(opts.root)
-    board.with { mut b => b.disk = disk }
+    board.with { mut b => b.disk = disk; b.docker_busy = !opts.projects }
     scope {
         let docker = fork { if !opts.projects { survey_docker(opts, board, inbox, waker) } }
         survey_files(opts, board, stop, inbox, waker)
+        board.with { mut b => if b.docker_busy { b.phase = .Waiting } }
+        poke(inbox, waker)
         std.tasks.Task.join_ok(move docker)
     }
     if opts.progress { std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? () }
@@ -99,8 +104,8 @@ pub fn survey(
 priv fn survey_docker(opts: SurveyOptions, board: std.sync.Mutex<Board>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
     needs { std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
     match find_docker(opts.home, opts.min_bytes) {
-        .Ok(items) => { let all = items.clone(); board.with { mut b => let _ = b.add(all.clone()) } }
-        .Err(why) => board.with { mut b => b.docker = why.clone() },
+        .Ok(items) => { let all = items.clone(); board.with { mut b => let _ = b.add(all.clone()); b.docker_busy = false } }
+        .Err(why) => board.with { mut b => b.docker = why.clone(); b.docker_busy = false },
     }
     poke(inbox, waker)
 }

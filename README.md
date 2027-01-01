@@ -67,8 +67,8 @@ You can tap items, tabs, and the bottom line, or use these keys:
 | Enter        | Clean up what you selected          |
 | `q`          | Quit                                |
 
-Bigstuff asks before it deletes anything. You can keep using the list while it
-cleans up.
+Bigstuff asks before it deletes anything, and then lists only what will go, with
+what can't be made again on top. You can keep using the list while it cleans up.
 
 These options change what you see:
 
