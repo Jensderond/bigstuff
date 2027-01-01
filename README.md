@@ -79,8 +79,9 @@ These options change what you see:
 | `-l`, `--list`     | Print the list and exit, without deleting anything  |
 | `--update`         | Install the newest version                          |
 
-When you mistype an option, such as `--updatw`, Bigstuff asks if you want to run
-the command you meant. A script just gets the error.
+When you mistype an option, such as `--updatw`, `-list`, or `update`, Bigstuff
+asks if you want to run the command you meant. A script just gets the error, and
+a folder with that name goes first.
 
 ### What it finds
 
