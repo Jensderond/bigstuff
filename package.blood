@@ -1,7 +1,7 @@
 /// Build: `blood build -o bigstuff` in this folder; `~/.local/bin/bigstuff` links to the result.
 Package {
     name: "bigstuff"
-    version: "0.5.0"
+    version: "0.6.0"
     toolchain: "0.0.28"
     entry: "bigstuff.main"
     // The macOS calls in macos.blood.

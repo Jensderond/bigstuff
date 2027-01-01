@@ -7,7 +7,7 @@ const GB: u64 = 1_073_741_824
 priv const CLEANERS: u64 = 4
 
 @derive(cli.Command)
-@cli.Command(name: "bigstuff", version: "0.5.0", about: "Find dependencies, builds, caches, logs, worktrees and Docker leftovers that take up space, and choose what to clean up.")
+@cli.Command(name: "bigstuff", version: "0.6.0", about: "Find dependencies, builds, caches, logs, worktrees and Docker leftovers that take up space, and choose what to clean up.")
 pub struct Args {
     @cli.Command(short: "s", value_name: "MB", default: "10", help: "only show what is larger than this")
     size: u32,
