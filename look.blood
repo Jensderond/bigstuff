@@ -111,13 +111,13 @@ pub fn big_figures(text: str, double: bool) -> Vec<str> {
 }
 
 /// A button that is easy to hit with a thumb. Only the one that does harm is filled.
-pub fn draw_button(mut v: tui.View<Msg>, skin: Skin, label: str, danger: bool, msg: Msg) {
+pub fn draw_button(mut v: tui.View<Msg>, skin: Skin, label: str, width: tui.Sizing, danger: bool, msg: Msg) {
     if danger {
-        v.col(tui.Box { width: .Fill, height: .Fixed(3), background: skin.danger, padding: tui.Insets { top: 1 } }) { mut v =>
+        v.col(tui.Box { width, height: .Fixed(3), background: skin.danger, padding: tui.Insets { top: 1 } }) { mut v =>
             v.text(label, .{ width: .Fill, align: .Center, bold: true, foreground: ui.tokens.PackedColor.hex(0xffffff) })
         }
     } else {
-        v.col(tui.Box { width: .Fill, height: .Fixed(3), border: .Single, border_color: skin.soft }) { mut v =>
+        v.col(tui.Box { width, height: .Fixed(3), border: .Single, border_color: skin.soft }) { mut v =>
             v.text(label, .{ width: .Fill, align: .Center, bold: true, foreground: skin.soft })
         }
     }

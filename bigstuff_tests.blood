@@ -862,6 +862,45 @@ test "the question lists what goes, and nothing else" {
     assert p.update(Msg.Toggle { id: 2 }) is .None
 }
 
+test "a second tap on clean never means yes" {
+    let choices: Vec<Vec<u64>> = [[0], [3], [0, 1, 2, 3]]
+    for (cols, rows) in [(40u16, 12u16), (40, 14), (48, 14), (90, 9), (90, 15), (40, 30), (48, 30), (48, 36), (80, 24), (110, 40)] {
+        for marks in choices {
+            let p = sample()
+            for id in marks { let _ = p.update(Msg.Toggle { id }) }
+            let app = tui.TestApp.new<Msg>(cols, rows)
+            app.draw { mut v => p.draw(mut v) }
+            let line = app.row(rows.to_u64() - 1)
+            let from = line[0..line.find("enter clean") ?? 0].str_width().to_u16()
+            assert from > 0
+            key(mut p, terminal.KEY_ENTER)
+            app.draw { mut v => p.draw(mut v) }
+            assert p.asking && app.contains("y") && app.contains("n")
+            // Right away, no tap does anything.
+            for y in 0..rows { for x in 0..cols { if app.click(x, y) is .Some(i) { let _ = p.update(app.rt.view.msgs[i]) } } }
+            assert p.asking && p.queue.is_empty()
+            // Later, it may take the question away, but no more than that, also when it is a line or two off.
+            p.clock += 1_000_000_000
+            for y in rows - 3..rows {
+                for x in from..from + 14 {
+                    if x >= cols { continue }
+                    if app.click(x, y) is .Some(i) { assert !(app.rt.view.msgs[i] is .Accept) && !(app.rt.view.msgs[i] is .Press { code: 'y' }) }
+                }
+            }
+            tap(mut app, mut p, if rows < 16 { "y clean up" } else { "y: Clean up" })
+            assert !p.asking && !p.queue.is_empty()
+        }
+    }
+}
+
+test "a key answers the question right away" {
+    let p = sample()
+    key(mut p, ' ')
+    key(mut p, terminal.KEY_ENTER)
+    key(mut p, 'y')
+    assert p.queue == [0]
+}
+
 test "the question stays true while there is news" {
     let p = sample()
     key(mut p, ' ')
@@ -1045,8 +1084,9 @@ test "rows stay put while someone is choosing" {
     assert p.rows == [3, 0, 2] && p.rows[p.table.selected] == 2
 }
 
-/// Taps the first place on screen that says `text`.
+/// Taps the first place on screen that says `text`, a while after the last tap.
 priv fn tap(mut app: tui.TestApp<Msg>, mut p: Picker, text: str) {
+    p.clock += 1_000_000_000
     app.draw { mut v => p.draw(mut v) }
     for y in 0..40u64 {
         let line = app.row(y)

@@ -341,14 +341,20 @@ priv fn Picker.draw_hints(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape)
     }
 }
 
-/// The question before anything is deleted, below a list of what that is. The bottom line stays empty with buttons, so that a second
-/// tap on "clean" does not hit one.
+/// As wide as the button that deletes. It stays left of where "clean" is in the hints, on any screen, so
+/// that a second tap there, or one that is a line off, never means yes.
+priv const YES_COLS: u16 = 14
+
+/// The question before anything is deleted, below a list of what that is. The bottom line stays empty
+/// with buttons, where the hints were.
 priv fn Picker.draw_question(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Shape, careful: Vec<str>) {
     let (count, bytes) = p.total()
     if !s.roomy {
-        v.row(tui.Box { gap: 2, ..ONE_LINE }) { mut v =>
+        v.row(tui.Box { gap: if s.cols >= 46 { 2 } else { 1 }, ..ONE_LINE }) { mut v =>
+            // "y" first, for the same reason. How much it is cannot be tapped.
+            draw_hint(mut v, skin, "y", "clean up", 'y')
             draw_hint(mut v, skin, "n", "keep", 'n')
-            draw_hint(mut v, skin, "y", "clean up $count, ${short_size(bytes)}${if careful.is_empty() { "" } else { ", with data" }}", 'y')
+            v.text("$count, ${short_size(bytes)}${if careful.is_empty() { "" } else { ", with data" }}", .{ width: .Fill, cut: .Right, foreground: skin.ink })
         }
         return
     }
@@ -360,8 +366,8 @@ priv fn Picker.draw_question(p: Picker, mut v: tui.View<Msg>, skin: Skin, s: Sha
     }
     v.text("Deleted for good, not moved to the Trash.", .{ width: .Fill, height: .Fixed(1), foreground: skin.soft })
     v.row(tui.Box { width: .Fill, height: .Fixed(3), gap: 1 }) { mut v =>
-        draw_button(mut v, skin, "y: Clean up", true, .Accept)
-        draw_button(mut v, skin, "n: Cancel", false, .Cancel)
+        draw_button(mut v, skin, "y: Clean up", .Fixed(YES_COLS), true, .Accept)
+        draw_button(mut v, skin, "n: Cancel", .Fill, false, .Cancel)
     }
     blank(mut v)
 }

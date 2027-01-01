@@ -77,7 +77,8 @@ pub struct Picker {
     pub clock: u64 = 0,
     pub touched: Option<u64> = .None,
     pub sorted: u64 = 0,
-    /// Taps before this moment were aimed at rows that have moved since.
+    /// Taps before this moment were aimed at what was there before: rows that have moved since, or "clean"
+    /// where the question is now.
     pub taps_from: u64 = 0,
     /// The rows that one step of the wheel scrolls.
     pub wheel: u64 = 3,
@@ -324,6 +325,7 @@ priv fn Picker.ask(mut p: Picker) {
     p.rows = [i for i in 0..p.items.len() if p.is_asked(i)]
     p.sort_rows([item.careful for item in p.items])
     p.table = tui.kit.TableState.new()
+    p.taps_from = p.clock + TAP_NS
 }
 
 /// Keeps the question true when there is news about what it shows, without putting the rows in another order.
@@ -416,6 +418,9 @@ priv fn Picker.scroll(mut p: Picker, by: u64, down: bool) {
     p.table.selected = std.num.clamp(p.table.selected, p.table.offset, std.num.min(p.table.offset + p.page, n) - 1)
 }
 
+/// Whether a tap comes so soon after the question opened that it was the second one on "clean".
+priv fn Picker.is_too_soon(p: Picker) -> bool { p.asking && p.clock < p.taps_from }
+
 pub fn Picker.update(mut p: Picker, msg: Msg) -> tui.Action {
     match msg {
         .Tick => return .Redraw,
@@ -426,9 +431,10 @@ pub fn Picker.update(mut p: Picker, msg: Msg) -> tui.Action {
             if p.rows.find_index({ r => r == id }) is .Some(at) { p.table.select(at, p.rows.len(), p.page) }
             p.toggle(id)
         }
-        .Press { code } => return p.press(code),
-        .Accept => p.begin(),
-        .Cancel => p.cancel(),
+        // A key that is really pressed does not come through here, so that one always counts.
+        .Press { code } => return if p.is_too_soon() { .None } else { p.press(code) },
+        .Accept => { if !p.asking || p.is_too_soon() { return .None }; p.begin() }
+        .Cancel => { if !p.asking || p.is_too_soon() { return .None }; p.cancel() }
     }
     .Redraw
 }
